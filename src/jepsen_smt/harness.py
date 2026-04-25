@@ -1,0 +1,255 @@
+"""Execute a Skeleton against a SUT (SQLite or PostgreSQL).
+
+The driver opens one connection per transaction, BEGINs them all, sends
+each op in roughly schedule order with one round per op-index, then
+COMMITs in commit-time order. This guarantees concurrency: every tx is
+in flight before any commits.
+
+Reads return the SUT's actual observed values; writes are sent as
+parameterized SQL. The returned `Observation` records what each read saw
+and which (if any) tx aborted.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .model import Op, OpKind, Skeleton
+
+
+# ---------- Observation type ----------
+
+@dataclass
+class Observation:
+    """Outcome of running one Skeleton against a SUT.
+
+    reads[(tid, op_idx)] = value read (None if the read failed / tx aborted)
+    aborted[tid] = True if the tx was aborted by the SUT
+    """
+    skeleton: Skeleton
+    reads: dict[tuple[int, int], Optional[int]] = field(default_factory=dict)
+    aborted: dict[int, bool] = field(default_factory=dict)
+    sut: str = ""
+    error: Optional[str] = None
+
+
+# ---------- SQLite driver ----------
+
+def _sqlite_setup(db_path: str, n_keys: int):
+    conn = sqlite3.connect(db_path, isolation_level=None, timeout=5)
+    conn.execute("DROP TABLE IF EXISTS kv")
+    conn.execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+    for k in range(n_keys):
+        conn.execute("INSERT INTO kv (k, v) VALUES (?, 0)", (k,))
+    conn.close()
+
+
+def run_sqlite(skeleton: Skeleton, db_path: str = ":memory:") -> Observation:
+    """Run a skeleton against SQLite SERIALIZABLE.
+
+    SQLite's default isolation under file:rw + WAL is effectively
+    serializable; concurrent writers serialize on the database lock.
+    For :memory: we use a shared cache so connections see each other.
+    """
+    obs = Observation(skeleton=skeleton, sut="sqlite-serializable")
+    conns: list[sqlite3.Connection] = []
+    if db_path == ":memory:":
+        # Shared in-memory: every connection sees the same DB.
+        # SQLite requires "file::memory:?cache=shared" with uri=True.
+        db_path = "file::memory:?cache=shared"
+        uri = True
+    else:
+        uri = False
+
+    try:
+        # Setup: one helper connection writes initial state.
+        helper = sqlite3.connect(db_path, uri=uri, isolation_level=None, timeout=5)
+        helper.execute("DROP TABLE IF EXISTS kv")
+        helper.execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+        for k in range(skeleton.n_keys):
+            helper.execute("INSERT INTO kv (k, v) VALUES (?, 0)", (k,))
+        # Keep helper open so :memory: shared cache stays alive.
+
+        for _ in skeleton.transactions:
+            c = sqlite3.connect(db_path, uri=uri, isolation_level=None, timeout=5)
+            # SQLite serializable-ish: BEGIN IMMEDIATE acquires write lock.
+            conns.append(c)
+
+        for tid, _ in enumerate(skeleton.transactions):
+            try:
+                conns[tid].execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as e:
+                obs.aborted[tid] = True
+                obs.error = f"begin tx{tid}: {e}"
+                continue
+            obs.aborted[tid] = False
+
+        # Op-index round-robin: round 0 of each tx, then round 1, etc.
+        max_ops = max(len(t.ops) for t in skeleton.transactions)
+        for round_idx in range(max_ops):
+            for tid, txn in enumerate(skeleton.transactions):
+                if round_idx >= len(txn.ops) or obs.aborted.get(tid):
+                    continue
+                op = txn.ops[round_idx]
+                _execute_op(conns[tid], tid, round_idx, op, obs)
+
+        # Commit phase
+        for tid, txn in enumerate(skeleton.transactions):
+            if obs.aborted.get(tid):
+                try:
+                    conns[tid].execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            else:
+                # If skeleton has explicit ABORT, rollback; else commit.
+                explicit_abort = any(o.kind == OpKind.ABORT for o in txn.ops)
+                try:
+                    if explicit_abort:
+                        conns[tid].execute("ROLLBACK")
+                        obs.aborted[tid] = True
+                    else:
+                        conns[tid].execute("COMMIT")
+                except sqlite3.OperationalError as e:
+                    obs.aborted[tid] = True
+                    obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+    finally:
+        for c in conns:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            helper.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return obs
+
+
+# ---------- PostgreSQL driver ----------
+
+_PG_ISOLATION_MAP = {
+    "READ COMMITTED": "READ_COMMITTED",
+    "REPEATABLE READ": "REPEATABLE_READ",
+    "SERIALIZABLE": "SERIALIZABLE",
+}
+
+
+def run_postgres(
+    skeleton: Skeleton,
+    dsn: str = "postgresql://localhost/jepsen_smt_redteam",
+    isolation: str = "REPEATABLE READ",
+) -> Observation:
+    """Run skeleton against PostgreSQL.
+
+    isolation: "READ COMMITTED", "REPEATABLE READ" (= SI), or "SERIALIZABLE" (SSI).
+    statement_timeout and lock_timeout are set per connection (in autocommit
+    mode, before the tx starts) so a blocked WW-conflict will raise rather
+    than hang forever. The isolation level is set as a connection attribute.
+    """
+    import psycopg
+    from psycopg import IsolationLevel
+
+    obs = Observation(skeleton=skeleton, sut=f"postgres-{isolation.lower().replace(' ','-')}")
+    conns: list = []
+    helper = None
+
+    iso_enum = getattr(IsolationLevel, _PG_ISOLATION_MAP[isolation])
+
+    try:
+        helper = psycopg.connect(dsn, autocommit=True)
+        with helper.cursor() as cur:
+            cur.execute("DROP TABLE IF EXISTS kv")
+            cur.execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+            for k in range(skeleton.n_keys):
+                cur.execute("INSERT INTO kv (k, v) VALUES (%s, 0)", (k,))
+
+        for _ in skeleton.transactions:
+            c = psycopg.connect(dsn)
+            # In autocommit, set session-level timeouts, then disable autocommit.
+            c.autocommit = True
+            with c.cursor() as cur:
+                cur.execute("SET statement_timeout = 500")
+                cur.execute("SET lock_timeout = 500")
+            c.autocommit = False
+            c.isolation_level = iso_enum
+            conns.append(c)
+
+        for tid in range(skeleton.n_txns):
+            obs.aborted[tid] = False
+
+        max_ops = max(len(t.ops) for t in skeleton.transactions)
+        for round_idx in range(max_ops):
+            for tid, txn in enumerate(skeleton.transactions):
+                if round_idx >= len(txn.ops) or obs.aborted.get(tid):
+                    continue
+                op = txn.ops[round_idx]
+                _execute_op_pg(conns[tid], tid, round_idx, op, obs)
+
+        for tid, txn in enumerate(skeleton.transactions):
+            if obs.aborted.get(tid):
+                try:
+                    conns[tid].rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            explicit_abort = any(o.kind == OpKind.ABORT for o in txn.ops)
+            try:
+                if explicit_abort:
+                    conns[tid].rollback()
+                    obs.aborted[tid] = True
+                else:
+                    conns[tid].commit()
+            except Exception as e:  # noqa: BLE001
+                obs.aborted[tid] = True
+                obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+    finally:
+        for c in conns:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if helper is not None:
+            try:
+                helper.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return obs
+
+
+# ---------- Per-op execution helpers ----------
+
+def _execute_op(conn, tid: int, op_idx: int, op: Op, obs: Observation) -> None:
+    try:
+        if op.kind == OpKind.READ:
+            cur = conn.execute("SELECT v FROM kv WHERE k = ?", (op.key,))
+            row = cur.fetchone()
+            obs.reads[(tid, op_idx)] = row[0] if row else None
+        elif op.kind == OpKind.WRITE:
+            conn.execute("UPDATE kv SET v = ? WHERE k = ?", (op.value, op.key))
+        elif op.kind == OpKind.ABORT:
+            # Handled in the commit phase.
+            pass
+    except sqlite3.OperationalError as e:
+        obs.aborted[tid] = True
+        obs.error = (obs.error or "") + f" tx{tid} op{op_idx}: {e};"
+
+
+def _execute_op_pg(conn, tid: int, op_idx: int, op: Op, obs: Observation) -> None:
+    try:
+        with conn.cursor() as cur:
+            if op.kind == OpKind.READ:
+                cur.execute("SELECT v FROM kv WHERE k = %s", (op.key,))
+                row = cur.fetchone()
+                obs.reads[(tid, op_idx)] = row[0] if row else None
+            elif op.kind == OpKind.WRITE:
+                cur.execute("UPDATE kv SET v = %s WHERE k = %s", (op.value, op.key))
+            elif op.kind == OpKind.ABORT:
+                pass
+    except Exception as e:  # noqa: BLE001
+        obs.aborted[tid] = True
+        obs.error = (obs.error or "") + f" tx{tid} op{op_idx}: {e};"

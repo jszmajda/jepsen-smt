@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jepsen-smt"
+version = "0.0.0"
+description = "SMT-augmented Jepsen experiments — see thesis.md and PLAN.md"
+requires-python = ">=3.12"
+readme = "thesis.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
