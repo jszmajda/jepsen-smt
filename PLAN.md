@@ -644,37 +644,47 @@ before any experiment writes its first record.
   much smaller effect threshold, or expand scope beyond a weekend.
   Don't claim results that the sample size can't support.
 
-### Validation discipline (red-team review)
+### Skeptical-review discipline (red-team)
 
-Every Strong-success claim must survive a red-team review before
-counting as validated. The red-team is a *context-free* adversarial
-agent that mutates the implementation, runs the experiment, and
-observes whether headline numbers change. See
-`scripts/red-team-prompt.md` for the reusable persona; invoke a fresh
-`general-purpose` agent with that template plus an experiment-
-specific context block.
+Every experiment that produces a result — strong success, weak
+result, null, or negative — must be subjected to a red-team review.
+The red-team is a *context-free* adversarial agent that attempts to
+*disprove* the experiment's conclusion through code mutations and
+observation. See `scripts/red-team-prompt.md` for the reusable
+persona; invoke a fresh `general-purpose` agent with that template
+plus an experiment-specific context block.
+
+The review applies symmetrically:
+
+- For **positive results**, the agent attacks the framing — looks
+  for inflated magnitudes, unfair comparisons, vacuous solver
+  steps, or oracles that rubber-stamp.
+- For **null / negative results**, the agent attacks the
+  infrastructure — injects known signals to verify the test could
+  have caught them, swaps in looser detectors, checks statistical
+  power. A null that survives this gate is informative; a null that
+  collapses under it was guaranteed by tooling, not by absence of
+  effect.
 
 **What "validated" requires:**
-- Numeric Strong criterion met as written.
-- Red-team agent has attempted ≥ 4 mutation classes from the prompt
-  template's catalog (encoding load-bearing, oracle vacuity, harness
-  fidelity, baseline strength, generator vacuity, solver-not-doing-
-  work, counting cross-validation) and failed to **KILL** the claim.
-- **WEAKENS** verdicts trigger an honest restatement of the headline
-  *before* validation; the weakened claim must still meet a Strong
-  criterion to be re-validated.
-- **KILLS** verdicts mark the experiment as "framing artifactual" and
-  require redesign before re-running.
+- ≥ 4 mutation classes attempted from the prompt template's catalog.
+- Red-team agent failed to **OVERTURN** the conclusion.
+- **WEAKENS** verdicts trigger an honest restatement *before*
+  validation; the weakened conclusion must still be defensible.
+- **OVERTURNS** verdicts mark the experiment "conclusion artifactual"
+  — the result must be redesigned or restated entirely before
+  re-running.
 
 **Output:** `RED_TEAM_<TAG>.md` at the project root, one per experiment.
 
 **Why this is non-negotiable:** the L5 review (see `RED_TEAM_E1.md`)
-killed the original "20× SMT-guided" framing on a single mutation
+overturned the original "20× SMT-guided" framing on a single mutation
 (the SMT solver's `check()` result was being discarded). The
 restatement landed at "5× over a structurally-aware baseline," which
 re-validated only after a follow-up commit that put Z3 actually in
-the design loop. Without the red-team gate, the team would have
-reported the inflated number with no idea it was inflated.
+the design loop. Symmetrically, when an experiment reports "no
+effect," the red-team must confirm the experiment could have caught
+an effect if one existed — otherwise the null tells us nothing.
 
 ### Engineering hygiene
 

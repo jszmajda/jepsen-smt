@@ -203,15 +203,21 @@ This DAG is the prescriptive version; reality will deviate. The
 fast-fail probes are the load-bearing structure — they save the
 weekend more than any encoding cleverness.
 
-## Red-Team Agent (validation gate)
+## Red-Team Agent (skeptical-review gate)
 
-Whenever an experiment hits its Strong success criterion, *before*
-declaring it validated, invoke the Red-Team Agent with a context
-block describing the specific claims and code paths. The agent is
-context-free by design — it has no priors from the main
-conversation, so the team's framing must defend itself on the
-evidence alone. It mutates the implementation, runs the experiment,
-observes what changes, and emits `RED_TEAM_<TAG>.md`.
+After *every* experiment that produces a result — strong success,
+weak result, null, or negative — invoke the Red-Team Agent with a
+context block describing the conclusion and code paths. The agent
+is context-free by design — no priors from the main conversation,
+so the framing must defend itself on the evidence alone. It mutates
+the implementation, runs the experiment, observes what changes, and
+emits `RED_TEAM_<TAG>.md`.
+
+The review is symmetric: for positive results it tries to inflate
+or unmake the apparent effect; for null results it injects known
+signals to verify the test could have caught them. A null that
+survives the gate is informative; a null that collapses under it
+was guaranteed by tooling.
 
 **Persona and prompt template:** `scripts/red-team-prompt.md`.
 
@@ -221,16 +227,16 @@ describing the experiment, the claims, code locations, isolated
 test resources (e.g. `jepsen_smt_redteam` Postgres DB), and any
 specific mutations the orchestrator wants tested.
 
-**Validation rule.** A Strong-success result is *validated* only if
-the red-team agent fails to **KILL** the claim. **WEAKENS** verdicts
-trigger an honest restatement before validation can complete; the
-weakened version must still satisfy a Strong criterion. **KILLS**
-verdicts mark the experiment "framing artifactual" — restructure
-before re-running.
+**Validation rule.** A result is *validated* only if the red-team
+agent fails to **OVERTURN** its conclusion. **WEAKENS** verdicts
+trigger an honest restatement before validation. **OVERTURNS**
+verdicts mark the experiment "conclusion artifactual" — restructure
+or restate entirely before re-running.
 
 This is engineering discipline, not automation — there is no
 mechanical gate. The orchestrator is responsible for invoking the
-red-team review *every time* a Strong claim is on the table.
+red-team review *every time* an experiment produces any result,
+including nulls.
 
 **Time budget:** ~30–45 min per experiment. Less than 1% of the work
 of running the experiment in the first place; pays for itself the
