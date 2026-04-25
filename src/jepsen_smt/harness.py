@@ -28,10 +28,15 @@ class Observation:
 
     reads[(tid, op_idx)] = value read (None if the read failed / tx aborted)
     aborted[tid] = True if the tx was aborted by the SUT
+    final_state[key] = value visible in the DB after all commits.
+        Used by the oracle to verify committed writes actually persisted —
+        a SUT that returns reads but silently drops writes will have
+        final_state still showing initial values, exposing it as broken.
     """
     skeleton: Skeleton
     reads: dict[tuple[int, int], Optional[int]] = field(default_factory=dict)
     aborted: dict[int, bool] = field(default_factory=dict)
+    final_state: dict[int, Optional[int]] = field(default_factory=dict)
     sut: str = ""
     error: Optional[str] = None
 
@@ -115,6 +120,14 @@ def run_sqlite(skeleton: Skeleton, db_path: str = ":memory:") -> Observation:
                 except sqlite3.OperationalError as e:
                     obs.aborted[tid] = True
                     obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+
+        # Final-state read: visible kv state after all commits.
+        try:
+            cur = helper.execute("SELECT k, v FROM kv")
+            for row in cur.fetchall():
+                obs.final_state[row[0]] = row[1]
+        except sqlite3.Error as e:
+            obs.error = (obs.error or "") + f" final-state read: {e};"
     finally:
         for c in conns:
             try:
@@ -136,6 +149,25 @@ _PG_ISOLATION_MAP = {
     "REPEATABLE READ": "REPEATABLE_READ",
     "SERIALIZABLE": "SERIALIZABLE",
 }
+
+
+def run_noop_sut(skeleton: Skeleton) -> Observation:
+    """Reference broken SUT: returns 0 for every read, accepts every
+    write silently, never aborts, and leaves the DB unchanged. Used as
+    a negative control: with the write-persistence post-check the
+    oracle should flag this as broken even though its read pattern
+    mimics a real SI run.
+    """
+    obs = Observation(skeleton=skeleton, sut="noop-stub")
+    for tid, txn in enumerate(skeleton.transactions):
+        obs.aborted[tid] = False
+        for j, op in enumerate(txn.ops):
+            if op.kind == OpKind.READ:
+                obs.reads[(tid, j)] = 0
+    # Final state: every key still 0 because no write persisted.
+    for k in range(skeleton.n_keys):
+        obs.final_state[k] = 0
+    return obs
 
 
 def run_postgres(
@@ -206,6 +238,17 @@ def run_postgres(
             except Exception as e:  # noqa: BLE001
                 obs.aborted[tid] = True
                 obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+
+        # Final-state read: visible kv state after all commits. The
+        # helper connection is autocommit and outside any tx, so it sees
+        # the post-commit state.
+        try:
+            with helper.cursor() as cur:
+                cur.execute("SELECT k, v FROM kv")
+                for row in cur.fetchall():
+                    obs.final_state[row[0]] = row[1]
+        except Exception as e:  # noqa: BLE001
+            obs.error = (obs.error or "") + f" final-state read: {e};"
     finally:
         for c in conns:
             try:

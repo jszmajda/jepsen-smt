@@ -79,22 +79,33 @@ def main(n: int, seed: int) -> int:
             row += f"  {anomaly_by_sut[s][v]:>26d}"
         print(row)
 
-    # Pairwise divergence and expected-pattern check
+    # Pairwise divergence and expected-pattern check.
+    # NB: post-RED_TEAM_E11, "legal-but-degenerate" is treated as
+    # NOT-EQUIVALENT-TO "legal-si" — a SUT that writer-locks tx1 and
+    # never lets it run any reads is not "preventing the anomaly," it's
+    # refusing to exercise the workload at all.
     print("\n=== Cross-SUT agreement ===")
     diverged = 0
     expected_diverge = 0
     unexpected = []
+    sqlite_degenerate = 0
     for skel_hash, sut_verdicts in by_skel.items():
         verdicts = set(sut_verdicts.values())
+        if sut_verdicts.get("sqlite-serializable") == "legal-but-degenerate":
+            sqlite_degenerate += 1
         if len(verdicts) == 1:
             continue
         diverged += 1
-        # Is this divergence within the expected SI-vs-SER pattern?
         pg_rr = sut_verdicts.get("postgres-repeatable-read")
+        # Expected SI-vs-SER pattern:
+        # - PG RR exhibits the anomaly
+        # - PG SER classifies legal-si (after aborting one tx)
+        # - SQLite either classifies legal-si OR legal-but-degenerate
         is_expected = (
             pg_rr in ("write-skew", "g2-item")
-            and sut_verdicts.get("sqlite-serializable") == "legal-si"
             and sut_verdicts.get("postgres-serializable") == "legal-si"
+            and sut_verdicts.get("sqlite-serializable")
+                in ("legal-si", "legal-but-degenerate")
         )
         if is_expected:
             expected_diverge += 1
@@ -102,10 +113,11 @@ def main(n: int, seed: int) -> int:
             unexpected.append((skel_hash[:8], sut_verdicts))
 
     total = len(by_skel)
-    print(f"  total skeletons:         {total}")
-    print(f"  divergent SUT-triples:   {diverged}/{total} ({100*diverged/total:.0f}%)")
+    print(f"  total skeletons:                  {total}")
+    print(f"  divergent SUT-triples:            {diverged}/{total} ({100*diverged/total:.0f}%)")
+    print(f"  SQLite degenerate (writer-lock):  {sqlite_degenerate}/{total}")
     print(f"  matching expected SI/SER pattern: {expected_diverge}")
-    print(f"  unexpected divergence:   {len(unexpected)}")
+    print(f"  unexpected divergence:            {len(unexpected)}")
     if unexpected:
         print("\n  Unexpected divergences (first 5):")
         for h, sv in unexpected[:5]:

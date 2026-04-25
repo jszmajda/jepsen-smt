@@ -393,7 +393,9 @@ def hit_rate(records: list[RunRecord], sut: str, anomaly: str | None = None) -> 
     rs = [r for r in records if r.sut == sut]
     if anomaly is None:
         hits = [r for r in rs if r.verdict not in
-                ("legal-si", "ambiguous", "ambiguous-failed")]
+                ("legal-si", "legal-but-degenerate",
+                 "degenerate-no-persistence",
+                 "ambiguous", "ambiguous-failed")]
     else:
         hits = [r for r in rs if r.verdict == anomaly]
     return len(hits), len(rs)

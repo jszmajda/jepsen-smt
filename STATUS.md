@@ -1,17 +1,42 @@
 # Project Status & Learnings
 
 ## In one paragraph
-Databases promise that when many people use them at the same time, nothing weird will happen — your data won't get scrambled, your edits won't quietly vanish. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt for these bugs is to throw random work at a database and see if it cracks. We're trying something different: we're using a *logic puzzle solver* (technically an "SMT solver" — see Glossary) to design test workloads that sit right on the edge of breaking the rules, on purpose. The hypothesis is that clever, tailored tests will find bugs faster than random ones. This is a weekend-scale proof of concept, not a finished product.
+Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (an "SMT solver" — see Glossary) to design test workloads that sit right on the edge of breaking the rules, on purpose. Hypothesis: clever, tailored tests will find bugs faster than random ones. Weekend-scale proof of concept, not a finished product.
 
 ## Where we are right now
-The three holes the red team poked yesterday are now patched, and the result is a story that's smaller than the original headline but actually defensible. The logic puzzle solver is now genuinely designing the test workloads — choosing which operations are reads, which are writes, and which keys they touch — instead of rubber-stamping a hand-written template. The random opponent has been upgraded from "completely arbitrary" to "at least knows the rough shape of the bug." Against that fairer opponent, the smart method still wins by about five times, comfortably above the two-times bar we promised ourselves. And there's a brand-new finding hiding in the data: when the solver is genuinely steering, it discovers about seventy percent more distinct test shapes than the old templated approach — so the solver's contribution shows up as variety rather than as a higher hit rate.
+The red team partly overturned yesterday's head-to-head comparison. What survived: the judge does real work, the three databases are genuinely separate, and PostgreSQL strict really does catch the workloads. What didn't: SQLite's perfect score was its writer lock blocking the second transaction before it ran anything; and the framework classifies fake stub databases as identical to real ones. The big claim — "we can distinguish isolation implementations" — shrinks to: on workloads built to expose a known difference, the known difference shows.
 
 ## What's coming next
-- Pick the next cheap probe from our Tier-2 list. The most promising one asks whether different logic puzzle solvers — three competing engines we already have installed — invent different-looking test shapes from the same problem description. If they do, that's a free source of additional variety; if they don't, we've cheaply ruled out one path. About thirty minutes of compute either way.
-- Keep the negative controls (the databases that should never show bugs) in every future run. They've stayed clean across all four methods so far, and that's our ongoing proof that we're measuring real signal.
-- Resist the temptation to chase a flashier headline. A defensible five-times advantage with a visible diversity bonus is the result we want to build the rest of the project on.
+- Pause and pick a direction: finish the other red-team reviews; rebuild the head-to-head framework with a sharper judge; or step back and reassess the project.
+- Add a bug-injection check. Weaken one database deliberately and verify the framework notices — if it can't tell a stub from a real engine, it can't tell a buggy engine from a correct one.
 
 ## What we've learned (journal)
+
+### 2026-04-25 — Red team strikes again, and a flashy claim shrinks
+The red team finished reviewing yesterday's three-database matchup and a chunk of the headline didn't survive. Second time the discipline has caught us inflating a result — exactly its job.
+
+What held up: the judge (the code that decides whether a database showed an anomaly) does real work — swap in one that always says "fine" and the count goes to zero; one that always cries wolf and it balloons. The three databases are genuinely separate connections, confirmed by sentinel values. PostgreSQL's strictest mode really does catch and abort the troublesome workloads.
+
+What didn't: SQLite's perfect score was a side effect of its database-wide writer lock — on every workload, the second transaction was blocked before it could read or write anything. We called that "legal," but the truthful label is "the second transaction never ran." So we didn't actually test SQLite's isolation at all. Sharper version: the red team built a fake database that returns zero for every read and never aborts, and our framework classified it as identical to PostgreSQL relaxed. A second stub returning the other transaction's value got classified as strict. The comparison really detects "did this database abort one of the transactions?" — which correlates with isolation strength but isn't the same thing. The relaxed-mode verdict, meanwhile, is determined almost entirely by the *shape* of the workload.
+
+Honest restatement: our generator produces workloads designed to expose write skew (see Glossary); PostgreSQL relaxed permits it, strict aborts it, both as documented. We haven't shown the framework can distinguish *isolation implementations* — only that on workloads built to expose a known difference, the difference shows.
+
+Fixes are concrete. A judge separating "no anomaly" from "database refused to run the workload" closes the SQLite hole. A bug-injection test closes the stub hole.
+
+Why this is a good day: two days, two inflated claims caught before anything was built on top. Exactly what the discipline buys.
+
+### 2026-04-25 — Five scouts, two results, and one resurrection
+We ran the second tier of experiments the planned way — each preceded by a short, cheap scout designed to kill the idea fast if its premise didn't hold up. Five scouts went out: two greenlit, two killed, one greenlit a result a red team later partly overturned.
+
+The cleanest win was the head-to-head database comparison: twenty-three workloads against three databases — clean baseline, loose mode, strict mode — and every one produced exactly the textbook pattern. A red team is currently kicking the tires.
+
+The second result was more modest. A near-instant check that throws out workloads provably unable to expose any bug works correctly (it never wrongly excluded an interesting one), but only catches about one in seven — below the one-in-four bar we'd promised ourselves. Sound framework, small payoff at this scale.
+
+Two ideas were killed. One assumed workloads near the legal-versus-buggy boundary would cluster usefully; they do, but just under our pre-set bar. Another assumed wider concurrency would surface more bugs; the scout found variation comes from workload *shape*, not concurrency width. Both kills land just under their thresholds — the awkward side of pre-registering. The bars stand; experiments dropped.
+
+The most interesting story flipped. A scout had reported three logic-puzzle engines all give the same answer, so comparing them seemed redundant. A red team found the test problem was too narrow — with wider inputs the engines genuinely disagree — and that one of them had a real bug in our code, silently dropping a constraint in a corner case. Fixed; the comparison is back on the active list. Exactly what red teams are for.
+
+Round shape: one strong, one weak, two kills, one resurrection, one real bug fixed.
 
 ### 2026-04-25 — The fixes land, and the smaller story holds up
 We applied yesterday's three red-team fixes and re-ran the headline matchup. All three patches went in cleanly, and the picture that emerged is more honest, more interesting, and still good news.

@@ -25,6 +25,8 @@ class Verdict(Enum):
     READ_SKEW = "read-skew"
     LONG_FORK = "long-fork"
     G1A_ABORTED_READ = "g1a-aborted-read"
+    LEGAL_BUT_DEGENERATE = "legal-but-degenerate"  # one or more txs failed to execute their reads
+    DEGENERATE_NO_PERSISTENCE = "degenerate-no-persistence"  # writes didn't survive commit
     AMBIGUOUS = "ambiguous"
     AMBIGUOUS_FAILED = "ambiguous-failed"  # SUT errored / nothing committed
 
@@ -49,6 +51,51 @@ def classify(obs: Observation) -> OracleResult:
     committed = [tid for tid in range(sk.n_txns) if not obs.aborted.get(tid, False)]
     if not committed:
         return OracleResult(Verdict.AMBIGUOUS_FAILED, {"error": obs.error})
+
+    # Degenerate-run check (added per RED_TEAM_E11 finding): if any
+    # transaction in the skeleton was *expected* to perform reads but
+    # recorded zero observations, the run never actually exercised
+    # concurrency. Classifying it as "legal" would conflate
+    # "isolation prevented an anomaly" with "the SUT serialized
+    # everything before either tx could read." SQLite's writer-lock
+    # under our harness produces this pattern for tx 1.
+    degenerate_txs = []
+    for tid, txn in enumerate(sk.transactions):
+        expected_reads = sum(1 for o in txn.ops if o.kind == OpKind.READ)
+        if expected_reads == 0:
+            continue
+        actual_reads = sum(1 for (t, _) in obs.reads if t == tid)
+        if actual_reads == 0:
+            degenerate_txs.append({
+                "tid": tid,
+                "expected_reads": expected_reads,
+                "actual_reads": 0,
+                "aborted": obs.aborted.get(tid, False),
+            })
+    if degenerate_txs:
+        return OracleResult(
+            Verdict.LEGAL_BUT_DEGENERATE,
+            {"degenerate_txs": degenerate_txs, "error": obs.error},
+        )
+
+    # Write-persistence check (per RED_TEAM_E11 finding): if at least
+    # one committed tx wrote a non-zero value but the final-state read
+    # shows every key still at the initial 0, the SUT silently dropped
+    # all writes — a hallmark of the no-op stub. The oracle should not
+    # rate that identically to a real SUT.
+    nonzero_attempted = any(
+        o.kind == OpKind.WRITE and o.value not in (None, 0)
+        for tid in committed
+        for o in sk.transactions[tid].ops
+    )
+    if nonzero_attempted and obs.final_state:
+        any_visible = any(v not in (None, 0) for v in obs.final_state.values())
+        if not any_visible:
+            return OracleResult(
+                Verdict.DEGENERATE_NO_PERSISTENCE,
+                {"final_state": dict(obs.final_state),
+                 "error": obs.error},
+            )
 
     # G1a: any committed reader saw a value that only the aborted writer wrote?
     aborted_writes = _writes_per_tx(sk, only_aborted=True, obs=obs)
