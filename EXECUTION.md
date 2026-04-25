@@ -103,7 +103,9 @@ L2  S2 model.py ─────────────────────�
 L3  S3a harness.py    │  S3b oracle.py                      ~2h dev each (parallel)
 L4  P1 │ P2 │ P3 │ P4 │ P5 │ P6 │ P7                        ~2h wall (4-way //)
 L5  E1 minimal        │  E5            │  E9                Tier 1; ~1 weekend
+L5+ red-team review per experiment (gates L6)                ~30-45m each (//3)
 L6  E2 │ E3 │ E6 │ E8 │ E11                                 Tier 2; gated by probes
+L6+ red-team review per Tier-2 experiment                   ~30-45m each
 L7  E4 (gated by E3 outcome + E4 basin probe)                Tier 2
 L8  E7 │ E10 │ E12                                          Post-POC, deferred
 ```
@@ -201,6 +203,41 @@ This DAG is the prescriptive version; reality will deviate. The
 fast-fail probes are the load-bearing structure — they save the
 weekend more than any encoding cleverness.
 
+## Red-Team Agent (validation gate)
+
+Whenever an experiment hits its Strong success criterion, *before*
+declaring it validated, invoke the Red-Team Agent with a context
+block describing the specific claims and code paths. The agent is
+context-free by design — it has no priors from the main
+conversation, so the team's framing must defend itself on the
+evidence alone. It mutates the implementation, runs the experiment,
+observes what changes, and emits `RED_TEAM_<TAG>.md`.
+
+**Persona and prompt template:** `scripts/red-team-prompt.md`.
+
+**How to invoke:** spawn a `general-purpose` agent with the contents
+of `scripts/red-team-prompt.md` as the prompt, plus a Context block
+describing the experiment, the claims, code locations, isolated
+test resources (e.g. `jepsen_smt_redteam` Postgres DB), and any
+specific mutations the orchestrator wants tested.
+
+**Validation rule.** A Strong-success result is *validated* only if
+the red-team agent fails to **KILL** the claim. **WEAKENS** verdicts
+trigger an honest restatement before validation can complete; the
+weakened version must still satisfy a Strong criterion. **KILLS**
+verdicts mark the experiment "framing artifactual" — restructure
+before re-running.
+
+This is engineering discipline, not automation — there is no
+mechanical gate. The orchestrator is responsible for invoking the
+red-team review *every time* a Strong claim is on the table.
+
+**Time budget:** ~30–45 min per experiment. Less than 1% of the work
+of running the experiment in the first place; pays for itself the
+first time it kills a bad claim. (See `RED_TEAM_E1.md` for the
+canonical example: the original "20×" headline was killed on a
+single mutation, restated as "5×," and re-validated post-fix.)
+
 ## Explainer Agent (parallel layer)
 
 Throughout all phases, an Explainer Agent is invoked at every
@@ -218,6 +255,8 @@ running alongside the experiment work.
   Tier 1 minimal complete, etc.).
 - After any individual probe lands its result.
 - After any experiment hits Minimal or Strong success criteria.
+- **After each red-team review completes** — verdict goes in the
+  journal whether the claim survived, was weakened, or was killed.
 - After any decision is locked in or reversed.
 - After any user-initiated change of direction.
 - After any unexpected finding worth journaling — failures count.

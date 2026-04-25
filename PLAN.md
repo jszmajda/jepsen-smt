@@ -560,13 +560,18 @@ do the probe first, only commit weekend effort if it passes.
 **Recommended first cut (weekend, ordered).**
 1. E1 probe (~1h). Gates everything.
 2. E1 minimal end-to-end. ~1 day.
-3. E5 minimal — encode the 6 motifs, validate against
+3. **Red-team review of E1** (~30–45 min). Required before declaring
+   E1 validated. See `scripts/red-team-prompt.md`. If KILLS,
+   restructure before continuing.
+4. E5 minimal — encode the 6 motifs, validate against
    `fixtures/textbook_anomalies.py`. ~half day.
-4. E9 probe (~1h) → E9 minimal if probe passes. ~half day.
+5. **Red-team review of E5** (~30 min).
+6. E9 probe (~1h) → E9 minimal if probe passes. ~half day.
+7. **Red-team review of E9** (~30 min).
 
-If steps 1–4 land cleanly *and* time remains, pick **one** Tier-2
-experiment by running its probe. The probe outcome tells you whether
-the full experiment is worth the rest of the time.
+If steps 1–7 land cleanly *and* time remains, pick **one** Tier-2
+experiment by running its probe. Each Tier-2 experiment requires its
+own red-team review post-Strong-success.
 
 **Honest scope assessment.** The original plan was ~3× too ambitious
 for a weekend. After this restructuring it's still ambitious — Tier 1
@@ -638,6 +643,38 @@ before any experiment writes its first record.
   1.5× from 2× hit-rate at 95% CI for rare events. Either accept a
   much smaller effect threshold, or expand scope beyond a weekend.
   Don't claim results that the sample size can't support.
+
+### Validation discipline (red-team review)
+
+Every Strong-success claim must survive a red-team review before
+counting as validated. The red-team is a *context-free* adversarial
+agent that mutates the implementation, runs the experiment, and
+observes whether headline numbers change. See
+`scripts/red-team-prompt.md` for the reusable persona; invoke a fresh
+`general-purpose` agent with that template plus an experiment-
+specific context block.
+
+**What "validated" requires:**
+- Numeric Strong criterion met as written.
+- Red-team agent has attempted ≥ 4 mutation classes from the prompt
+  template's catalog (encoding load-bearing, oracle vacuity, harness
+  fidelity, baseline strength, generator vacuity, solver-not-doing-
+  work, counting cross-validation) and failed to **KILL** the claim.
+- **WEAKENS** verdicts trigger an honest restatement of the headline
+  *before* validation; the weakened claim must still meet a Strong
+  criterion to be re-validated.
+- **KILLS** verdicts mark the experiment as "framing artifactual" and
+  require redesign before re-running.
+
+**Output:** `RED_TEAM_<TAG>.md` at the project root, one per experiment.
+
+**Why this is non-negotiable:** the L5 review (see `RED_TEAM_E1.md`)
+killed the original "20× SMT-guided" framing on a single mutation
+(the SMT solver's `check()` result was being discarded). The
+restatement landed at "5× over a structurally-aware baseline," which
+re-validated only after a follow-up commit that put Z3 actually in
+the design loop. Without the red-team gate, the team would have
+reported the inflated number with no idea it was inflated.
 
 ### Engineering hygiene
 
