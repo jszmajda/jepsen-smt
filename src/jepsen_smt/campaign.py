@@ -168,10 +168,14 @@ def g2_item_template(rng: random.Random, n_keys: int = 3) -> Skeleton:
 
 
 def witness_skeleton(rng: random.Random, target: str = "write-skew",
-                     n_keys: int = 3) -> tuple[Skeleton, int, str]:
-    """SMT-guided generator. Returns (skeleton, z3_calls, target).
+                     n_keys: int = 3) -> tuple[Skeleton, int, str] | None:
+    """Template-based generator (post-red-team fix).
 
-    For E1 minimal we toggle between write-skew and g2-item templates.
+    Returns None if the SI witness check fails — previously the result of
+    enc.solver.check() was discarded, which the red-team review found to
+    be an empty gesture. This version actually rejects unsat skeletons.
+
+    For genuinely Z3-designed skeletons see `symbolic_witness_skeleton`.
     """
     solver = Z3Solver()
     if target == "write-skew":
@@ -181,10 +185,134 @@ def witness_skeleton(rng: random.Random, target: str = "write-skew",
     else:
         raise ValueError(f"unknown target {target}")
 
-    # Validate via SIEncoding that a witness exists for this concrete skeleton.
     enc = SIEncoding.build(sk)
     enc.solver.add(write_skew(enc) if target == "write-skew" else g2_item(enc))
-    enc.solver.check()
+    if enc.solver.check() != z3.sat:
+        return None
+    return sk, solver.call_count + 1, target
+
+
+def smart_random_skeleton(rng: random.Random, n_keys: int = 3,
+                          n_txns: int = 2) -> Skeleton:
+    """Structurally-aware random baseline (post-red-team fix).
+
+    Each tx has exactly 2 reads and 1 write, all keys uniformly random in
+    [0, n_keys). No bias toward shared reads or disjoint writes — those
+    are *consequences* random can hit by chance, not constraints.
+    """
+    txns = []
+    for tid in range(n_txns):
+        keys = list(range(n_keys))
+        rng.shuffle(keys)
+        r1, r2 = keys[0], keys[1]
+        wkey = rng.choice([r1, r2, keys[2 % len(keys)] if n_keys > 2 else r1])
+        ops = [Op.r(r1), Op.r(r2), Op.w(wkey, 100 + tid * 100)]
+        txns.append(Transaction(tid, ops))
+    return Skeleton(transactions=txns, n_keys=n_keys)
+
+
+def symbolic_witness_skeleton(rng: random.Random, target: str = "write-skew",
+                              n_txns: int = 2, ops_per_tx: int = 4,
+                              n_keys: int = 4
+                              ) -> tuple[Skeleton, int, str] | None:
+    """Genuinely Z3-designed skeleton (post-red-team fix).
+
+    Op kinds and keys are *symbolic* — Z3 picks them subject to:
+    (a) structural witness constraints for the target anomaly
+        (write-skew or g2-item, between txs 0 and 1)
+    (b) each tx has at least one read AND one write
+    (c) the resulting concrete skeleton actually has an SI history
+        exhibiting the anomaly (verified via SIEncoding)
+
+    If Z3 returns UNSAT or the verification fails, returns None.
+    """
+    seed = rng.randint(0, 10**9)
+    solver = Z3Solver()
+    s = solver.solver
+    s.set("random_seed", seed)
+
+    is_write = [[z3.Bool(f"w_{i}_{j}") for j in range(ops_per_tx)]
+                for i in range(n_txns)]
+    keys = [[z3.Int(f"k_{i}_{j}") for j in range(ops_per_tx)]
+            for i in range(n_txns)]
+    for i in range(n_txns):
+        for j in range(ops_per_tx):
+            s.add(keys[i][j] >= 0, keys[i][j] < n_keys)
+        # Each tx has at least one read AND at least one write
+        s.add(z3.Or(*[z3.Not(is_write[i][j]) for j in range(ops_per_tx)]))
+        s.add(z3.Or(*[is_write[i][j] for j in range(ops_per_tx)]))
+
+    # Structural witness constraints between txs 0 and 1.
+    a, b = 0, 1
+    if target == "write-skew":
+        # Shared read key
+        shared_read = z3.Or(*[
+            z3.And(z3.Not(is_write[a][j]), z3.Not(is_write[b][l]),
+                   keys[a][j] == keys[b][l])
+            for j in range(ops_per_tx) for l in range(ops_per_tx)
+        ])
+        s.add(shared_read)
+        # Disjoint writes (every write of a has key != every write of b)
+        for j in range(ops_per_tx):
+            for l in range(ops_per_tx):
+                s.add(z3.Implies(z3.And(is_write[a][j], is_write[b][l]),
+                                 keys[a][j] != keys[b][l]))
+        # Anti-dep: a writes some key b reads
+        s.add(z3.Or(*[
+            z3.And(is_write[a][j], z3.Not(is_write[b][l]),
+                   keys[a][j] == keys[b][l])
+            for j in range(ops_per_tx) for l in range(ops_per_tx)
+        ]))
+        # Anti-dep: b writes some key a reads
+        s.add(z3.Or(*[
+            z3.And(is_write[b][j], z3.Not(is_write[a][l]),
+                   keys[b][j] == keys[a][l])
+            for j in range(ops_per_tx) for l in range(ops_per_tx)
+        ]))
+    elif target == "g2-item":
+        # Disjoint writes (without this, Z3 may pick same write key for both
+        # txs, which SI's WW-conflict-prevention then rejects in Phase 2).
+        for j in range(ops_per_tx):
+            for l in range(ops_per_tx):
+                s.add(z3.Implies(z3.And(is_write[a][j], is_write[b][l]),
+                                 keys[a][j] != keys[b][l]))
+        # a reads some key that b writes, b reads some key that a writes
+        s.add(z3.Or(*[
+            z3.And(z3.Not(is_write[a][j]), is_write[b][l],
+                   keys[a][j] == keys[b][l])
+            for j in range(ops_per_tx) for l in range(ops_per_tx)
+        ]))
+        s.add(z3.Or(*[
+            z3.And(z3.Not(is_write[b][j]), is_write[a][l],
+                   keys[b][j] == keys[a][l])
+            for j in range(ops_per_tx) for l in range(ops_per_tx)
+        ]))
+    else:
+        raise ValueError(f"unknown target {target}")
+
+    r = s.check()
+    solver.call_count += 1
+    if r != z3.sat:
+        return None
+
+    m = s.model()
+    txns = []
+    for i in range(n_txns):
+        ops: list[Op] = []
+        for j in range(ops_per_tx):
+            kv = m[keys[i][j]].as_long()
+            if z3.is_true(m[is_write[i][j]]):
+                ops.append(Op.w(kv, 100 + i * 100))
+            else:
+                ops.append(Op.r(kv))
+        txns.append(Transaction(i, ops))
+    sk = Skeleton(transactions=txns, n_keys=n_keys)
+
+    # Phase 2: actually verify the SI witness exists.
+    enc = SIEncoding.build(sk)
+    enc.solver.add(write_skew(enc) if target == "write-skew" else g2_item(enc))
+    if enc.solver.check() != z3.sat:
+        return None
     return sk, solver.call_count + 1, target
 
 
@@ -212,7 +340,14 @@ def run_campaign(cfg: CampaignConfig,
     with cfg.output_path.open("w") as f:
         for i in range(cfg.n_skeletons):
             t0 = time.perf_counter()
-            gen_out = generator(rng)
+            # Generators may return None to reject (unsat etc.); retry up to 5x.
+            attempts = 0
+            gen_out = None
+            while gen_out is None and attempts < 5:
+                gen_out = generator(rng)
+                attempts += 1
+            if gen_out is None:
+                continue
             if isinstance(gen_out, tuple):
                 sk, z3_calls, _target = gen_out
                 solver_name = "z3"

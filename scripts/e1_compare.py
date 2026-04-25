@@ -1,68 +1,88 @@
-"""E1 minimal: random vs SMT-guided generation, hit rate per SUT.
+"""E1 (post-red-team): hit rates across four generation methods.
 
-Generates N skeletons via each method. Each skeleton is run against
-SQLite SERIALIZABLE (negative control), PostgreSQL REPEATABLE READ
-(positive SUT, = SI), and PostgreSQL SERIALIZABLE (SSI, second
-negative). Hit-rate ratio computed for each SUT × method.
+Three baselines + one genuinely SMT-driven generator:
 
-Strong criterion: SMT-guided ≥ 2× random hit rate on PG REPEATABLE READ.
+- *uniform-random*: every op is uniformly chosen from {read, write} ×
+  [0, n_keys). Most don't have any anomaly-witnessing structure.
+- *smart-random*: each tx has 2 reads and 1 write but key choices are
+  uniformly random. A baseline aware of structure but not of motif.
+- *template-witness*: structural template (write-skew or g2-item)
+  fills in keys via a small Z3 problem; this is the original
+  generator, kept for comparison.
+- *symbolic-witness*: op kinds AND keys are symbolic Z3 variables;
+  Z3 picks them subject to structural witness constraints. This is
+  the "genuinely SMT-driven" path the red-team review demanded.
+
+Strong criterion: symbolic-witness ≥ 2× smart-random on PG REPEATABLE
+READ. Headline interpretation should compare against smart-random,
+not uniform-random — the latter inflates the ratio.
 """
 
 from __future__ import annotations
 
 import argparse
-import random
 import sys
 import time
 from pathlib import Path
 
 from jepsen_smt.campaign import (
-    CampaignConfig, hit_rate, random_skeleton, run_campaign, witness_skeleton,
+    CampaignConfig, hit_rate, random_skeleton, run_campaign,
+    smart_random_skeleton, symbolic_witness_skeleton, witness_skeleton,
 )
 from jepsen_smt.harness import run_postgres, run_sqlite
 
 
 SUTS = [
-    ("sqlite-serializable",     run_sqlite,   {}),
+    ("sqlite-serializable",      run_sqlite,   {}),
     ("postgres-repeatable-read", run_postgres, {"isolation": "REPEATABLE READ"}),
     ("postgres-serializable",    run_postgres, {"isolation": "SERIALIZABLE"}),
 ]
 
+TARGETS = ["write-skew", "g2-item"]
+
 
 def main(n: int, seed: int, outdir: Path) -> int:
     ts = time.strftime("%Y%m%d-%H%M%S")
-    rand_path = outdir / f"e1-random-{ts}.jsonl"
-    smt_path = outdir / f"e1-smt-{ts}.jsonl"
+    print(f"E1 (post-red-team): n={n} per method, seed={seed}")
 
-    print(f"E1 minimal: n={n} per method, seed={seed}")
+    methods = [
+        ("uniform-random",   lambda r: random_skeleton(r)),
+        ("smart-random",     lambda r: smart_random_skeleton(r)),
+        ("template-witness", lambda r: witness_skeleton(
+            r, target=TARGETS[r.randrange(2)])),
+        ("symbolic-witness", lambda r: symbolic_witness_skeleton(
+            r, target=TARGETS[r.randrange(2)])),
+    ]
 
-    print("\n→ Random campaign")
-    rcfg = CampaignConfig(experiment="E1", gen_method="random", n_skeletons=n,
-                          suts=SUTS, output_path=rand_path, seed=seed)
-    rrecs = run_campaign(rcfg, generator=lambda r: random_skeleton(r))
+    all_recs: dict[str, list] = {}
+    for label, gen in methods:
+        path = outdir / f"e1-{label}-{ts}.jsonl"
+        print(f"\n→ {label}")
+        cfg = CampaignConfig(experiment="E1", gen_method=label, n_skeletons=n,
+                             suts=SUTS, output_path=path, seed=seed)
+        all_recs[label] = run_campaign(cfg, generator=gen)
 
-    print("→ SMT-witness campaign (rotates write-skew / g2-item)")
-    targets = ["write-skew", "g2-item"]
-    def smt_gen(r):
-        t = targets[r.randrange(len(targets))]
-        return witness_skeleton(r, target=t)
-    scfg = CampaignConfig(experiment="E1", gen_method="smt-witness", n_skeletons=n,
-                          suts=SUTS, output_path=smt_path, seed=seed,
-                          target_anomaly=None)
-    srecs = run_campaign(scfg, generator=smt_gen)
-
-    print("\n=== Hit-rate summary ===")
-    print(f"{'SUT':32} {'random':>14} {'smt-witness':>14} {'ratio':>8}")
+    print("\n=== Hit-rate summary (anomaly-classifying runs / total) ===")
+    header = f"{'SUT':<30}"
+    for label, _ in methods:
+        header += f"  {label:>16}"
+    print(header)
     for sut_label, _, _ in SUTS:
-        rh, rt = hit_rate(rrecs, sut_label)
-        sh, st = hit_rate(srecs, sut_label)
-        rate_r = rh / rt if rt else 0.0
-        rate_s = sh / st if st else 0.0
-        ratio = (rate_s / rate_r) if rate_r > 0 else float("inf") if rate_s > 0 else 0.0
-        ratio_str = f"{ratio:.2f}x" if ratio != float("inf") else "∞"
-        print(f"{sut_label:32} {rh}/{rt} ({rate_r:.0%})  {sh}/{st} ({rate_s:.0%})  {ratio_str:>8}")
+        row = f"{sut_label:<30}"
+        for label, _ in methods:
+            h, t = hit_rate(all_recs[label], sut_label)
+            row += f"  {f'{h}/{t} ({100*h/t if t else 0:.0f}%)':>16}"
+        print(row)
 
-    print(f"\nrun records: {rand_path}, {smt_path}")
+    # Honest ratios on PG REPEATABLE READ, vs each baseline.
+    print("\n=== Ratios on PostgreSQL REPEATABLE READ ===")
+    sut = "postgres-repeatable-read"
+    base_uni = max(hit_rate(all_recs["uniform-random"], sut)[0] / n, 1 / (10 * n))
+    base_smart = max(hit_rate(all_recs["smart-random"], sut)[0] / n, 1 / (10 * n))
+    for label in ("template-witness", "symbolic-witness"):
+        rate = hit_rate(all_recs[label], sut)[0] / n
+        print(f"  {label:<20} vs uniform-random: {rate / base_uni:>5.1f}x"
+              f"   vs smart-random: {rate / base_smart:>5.1f}x")
     return 0
 
 
