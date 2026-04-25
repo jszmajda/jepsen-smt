@@ -141,6 +141,12 @@ def cvc5_solve():
                     start[i] < commit[k], start[k] < commit[i]))
     if pair_clauses:
         s.add(cv.Or(*pair_clauses))
+    else:
+        # Per RED_TEAM_P2 finding: when no qualifying pair exists, the
+        # anomaly predicate is vacuously False; cvc5's pythonic API drops
+        # an empty Or() silently, returning sat without the assertion.
+        # Z3 and Yices handle this correctly via z3.BoolVal(False).
+        s.add(cv.BoolVal(False))
 
     if s.check() != cv.sat:
         raise RuntimeError("cvc5 unsat")
