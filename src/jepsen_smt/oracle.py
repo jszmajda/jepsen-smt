@@ -25,6 +25,7 @@ class Verdict(Enum):
     READ_SKEW = "read-skew"
     LONG_FORK = "long-fork"
     G1A_ABORTED_READ = "g1a-aborted-read"
+    PHANTOM_READ = "phantom-read"
     LEGAL_BUT_DEGENERATE = "legal-but-degenerate"  # one or more txs failed to execute their reads
     DEGENERATE_NO_PERSISTENCE = "degenerate-no-persistence"  # writes didn't survive commit
     AMBIGUOUS = "ambiguous"
@@ -110,6 +111,13 @@ def classify(obs: Observation) -> OracleResult:
                         return OracleResult(Verdict.G1A_ABORTED_READ,
                                             {"reader": tid, "aborted_writer": atid,
                                              "key": k, "value": val})
+
+    # Phantom read: same tx does two predicate reads with the same
+    # predicate, gets different result sets. Under SI snapshot is fixed,
+    # so result sets MUST match; under RC they may differ.
+    ph = _detect_phantom_read(obs)
+    if ph is not None:
+        return OracleResult(Verdict.PHANTOM_READ, ph)
 
     # Write skew: pair of committed concurrent txs sharing a read,
     # writing disjoint keys, neither read the other's write.
@@ -197,6 +205,43 @@ def _detect_g2_item(obs: Observation) -> dict | None:
             return {"tx_a": i, "tx_b": k,
                     "i_reads_k_writes": list(cross_a),
                     "k_reads_i_writes": list(cross_b)}
+    return None
+
+
+def _detect_phantom_read(obs: Observation) -> dict | None:
+    """Same tx, same predicate, two reads with different result sets.
+
+    Under SI the snapshot is fixed at tx start, so any predicate read
+    in tx i should return the set of (k, v) rows committed before
+    start(i) that match the predicate — and that's the same set every
+    time. Different sets within a single tx is a phantom.
+    """
+    sk = obs.skeleton
+    for tid in range(sk.n_txns):
+        if obs.aborted.get(tid, False):
+            continue
+        # Find pairs of predicate reads in this tx with same predicate.
+        pred_reads = []
+        for j, op in enumerate(sk.transactions[tid].ops):
+            if op.kind == OpKind.PREDICATE_READ:
+                rows = obs.predicate_reads.get((tid, j))
+                if rows is not None:
+                    pred_reads.append((j, op.predicate, rows))
+        for i in range(len(pred_reads)):
+            for k in range(i + 1, len(pred_reads)):
+                j_i, pred_i, rows_i = pred_reads[i]
+                j_k, pred_k, rows_k = pred_reads[k]
+                if pred_i != pred_k:
+                    continue
+                if set(rows_i) != set(rows_k):
+                    return {
+                        "tx": tid,
+                        "predicate": pred_i,
+                        "first_op_idx": j_i,
+                        "second_op_idx": j_k,
+                        "first_set": rows_i,
+                        "second_set": rows_k,
+                    }
     return None
 
 

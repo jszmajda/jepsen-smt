@@ -27,7 +27,7 @@ from typing import Optional
 import z3
 
 from .harness import Observation
-from .model import OpKind, Skeleton
+from .model import OpKind, Skeleton, predicate_matches
 
 
 @dataclass
@@ -70,6 +70,18 @@ def _own_preceding_write(sk: Skeleton, tid: int, op_idx: int, key: int):
     return latest
 
 
+def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
+    """Yield (tid, value) for every committed tx writing `key`, excluding
+    a specified tid (typically the reader's own tid)."""
+    for tid, txn in enumerate(sk.transactions):
+        if tid == exclude_tid or obs.aborted.get(tid, False):
+            continue
+        for op in txn.ops:
+            if op.kind == OpKind.WRITE and op.key == key:
+                yield (tid, op.value)
+                break
+
+
 # ---------- Read-Committed ----------
 
 def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
@@ -83,8 +95,6 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         if v is None:
             continue
         op = sk.transactions[tid].ops[op_idx]
-        # Read-your-own-writes: if tx wrote (key, v) earlier in program
-        # order, the read is satisfied regardless of isolation level.
         own_v = _own_preceding_write(sk, tid, op_idx, op.key)
         if own_v is not None and own_v == v:
             continue
@@ -96,6 +106,32 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 f"read({op.key})={v} by tx {tid} op {op_idx}: "
                 f"no committed writer of that value")
             return False, "; ".join(notes)
+
+    # Predicate reads under RC: each (k, v) in the result set must have
+    # v reachable (= 0 or some committed write of k yields v) AND v
+    # must match the predicate. Sets may differ across reads (phantoms
+    # are RC-permitted).
+    for (tid, op_idx), rows in obs.predicate_reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+        if op.predicate is None:
+            continue
+        for (k, v) in rows:
+            if not predicate_matches(op.predicate, k, v):
+                notes.append(
+                    f"predicate_read tx {tid} op {op_idx}: row ({k},{v}) "
+                    f"in result set but doesn't match predicate {op.predicate}")
+                return False, "; ".join(notes)
+            if v == 0:
+                continue
+            # Some committed tx must have written (k, v).
+            writers = list(_writers_of_key_value(sk, obs, k, v))
+            if not writers:
+                notes.append(
+                    f"predicate_read tx {tid} op {op_idx}: row ({k},{v}) "
+                    f"has no committed writer of that value")
+                return False, "; ".join(notes)
     return True, ""
 
 
@@ -140,6 +176,79 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             if shared:
                 s.add(z3.Not(z3.And(start[i] < commit[k],
                                     start[k] < commit[i])))
+
+    # Predicate-read constraints. For each observed predicate read S
+    # by tx i, for every key k: if (k, V) ∈ S then visible value of k
+    # at snapshot is V; if k not in S, visible value at snapshot does
+    # not match the predicate.
+    for (tid, op_idx), rows in obs.predicate_reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+        if op.predicate is None:
+            continue
+        observed_by_key = dict(rows)  # k -> v
+        for k in range(sk.n_keys):
+            writers = list(_writers_of_key(sk, obs, k, tid))
+            if k in observed_by_key:
+                v_obs = observed_by_key[k]
+                # Visible value of k at snapshot must be v_obs.
+                if v_obs == 0:
+                    # No committed writer of k commits before tid's snapshot.
+                    forbids = []
+                    for (w_tid, w_val) in writers:
+                        if w_val not in (None, 0):
+                            forbids.append(commit[w_tid] >= start[tid])
+                    if forbids:
+                        s.add(z3.And(*forbids))
+                else:
+                    # Some writer with value v_obs commits before snapshot,
+                    # no other writer of k between.
+                    matching = [(j, val) for (j, val) in writers if val == v_obs]
+                    if not matching:
+                        return False, (
+                            f"predicate_read in tx {tid} op {op_idx}: "
+                            f"key {k} observed value {v_obs} but no committed "
+                            f"writer of that value (SI)")
+                    options = []
+                    for (j, _) in matching:
+                        cond = [commit[j] < start[tid]]
+                        for (m, _val) in writers:
+                            if m == j:
+                                continue
+                            cond.append(z3.Or(commit[m] <= commit[j],
+                                              commit[m] >= start[tid]))
+                        options.append(z3.And(*cond))
+                    s.add(z3.Or(*options))
+            else:
+                # k not in S: visible value of k at snapshot doesn't match P.
+                non_matching_options = []
+                if not predicate_matches(op.predicate, k, 0):
+                    # Visible value is 0 (no committed writer before snapshot).
+                    cond = []
+                    for (w_tid, w_val) in writers:
+                        if w_val not in (None, 0):
+                            cond.append(commit[w_tid] >= start[tid])
+                    non_matching_options.append(
+                        z3.And(*cond) if cond else z3.BoolVal(True))
+                for (w_tid, w_val) in writers:
+                    if w_val is None or w_val == 0:
+                        continue
+                    if predicate_matches(op.predicate, k, w_val):
+                        continue
+                    cond = [commit[w_tid] < start[tid]]
+                    for (m, _) in writers:
+                        if m == w_tid:
+                            continue
+                        cond.append(z3.Or(commit[m] <= commit[w_tid],
+                                          commit[m] >= start[tid]))
+                    non_matching_options.append(z3.And(*cond))
+                if not non_matching_options:
+                    return False, (
+                        f"predicate_read in tx {tid} op {op_idx}: "
+                        f"key {k} not in result but every reachable value "
+                        f"matches the predicate (SI)")
+                s.add(z3.Or(*non_matching_options))
 
     # Read constraints: for each observed (committed) read, the value
     # was the most-recent committed write of that key before this tx's
@@ -245,14 +354,7 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             s.add(z3.BoolVal(False))
             continue
 
-        writers_of_key = []
-        for w_tid in range(N):
-            if w_tid == tid or obs.aborted.get(w_tid):
-                continue
-            for w_op in sk.transactions[w_tid].ops:
-                if w_op.kind == OpKind.WRITE and w_op.key == op.key:
-                    writers_of_key.append((w_tid, w_op.value))
-                    break
+        writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
 
         if v == 0:
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
@@ -274,6 +376,64 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
                 options.append(z3.And(*cond))
             s.add(z3.Or(*options))
+
+    # Predicate-read constraints under SER: same logic as SI but using
+    # pos[] for ordering instead of start/commit.
+    for (tid, op_idx), rows in obs.predicate_reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+        if op.predicate is None:
+            continue
+        observed_by_key = dict(rows)
+        for k in range(sk.n_keys):
+            writers = list(_writers_of_key(sk, obs, k, tid))
+            if k in observed_by_key:
+                v_obs = observed_by_key[k]
+                if v_obs == 0:
+                    forbids = [pos[w] >= pos[tid] for (w, val) in writers
+                               if val not in (None, 0)]
+                    if forbids:
+                        s.add(z3.And(*forbids))
+                else:
+                    matching = [(w, val) for (w, val) in writers if val == v_obs]
+                    if not matching:
+                        return False, (
+                            f"predicate_read tx {tid} op {op_idx}: key {k} "
+                            f"observed {v_obs} but no committed writer (SER)")
+                    options = []
+                    for (w, _) in matching:
+                        cond = [pos[w] < pos[tid]]
+                        for (m, _val) in writers:
+                            if m == w:
+                                continue
+                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                        options.append(z3.And(*cond))
+                    s.add(z3.Or(*options))
+            else:
+                non_matching_options = []
+                if not predicate_matches(op.predicate, k, 0):
+                    cond = [pos[w] >= pos[tid] for (w, val) in writers
+                            if val not in (None, 0)]
+                    non_matching_options.append(
+                        z3.And(*cond) if cond else z3.BoolVal(True))
+                for (w, val) in writers:
+                    if val is None or val == 0:
+                        continue
+                    if predicate_matches(op.predicate, k, val):
+                        continue
+                    cond = [pos[w] < pos[tid]]
+                    for (m, _) in writers:
+                        if m == w:
+                            continue
+                        cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                    non_matching_options.append(z3.And(*cond))
+                if not non_matching_options:
+                    return False, (
+                        f"predicate_read tx {tid} op {op_idx}: key {k} "
+                        f"not in result but every reachable value matches "
+                        f"the predicate (SER)")
+                s.add(z3.Or(*non_matching_options))
 
     r = s.check()
     if r == z3.sat:
@@ -350,6 +510,62 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                     cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
                 options.append(z3.And(*cond))
             s.add(z3.Or(*options))
+
+    # Predicate-read constraints (mirrors check_ser).
+    for (tid, op_idx), rows in obs.predicate_reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+        if op.predicate is None:
+            continue
+        observed_by_key = dict(rows)
+        for k in range(sk.n_keys):
+            writers = list(_writers_of_key(sk, obs, k, tid))
+            if k in observed_by_key:
+                v_obs = observed_by_key[k]
+                if v_obs == 0:
+                    forbids = [pos[w] >= pos[tid] for (w, val) in writers
+                               if val not in (None, 0)]
+                    if forbids:
+                        s.add(z3.And(*forbids))
+                else:
+                    matching = [(w, val) for (w, val) in writers if val == v_obs]
+                    if not matching:
+                        return False, (
+                            f"predicate_read tx {tid} op {op_idx}: key {k} "
+                            f"observed {v_obs} but no committed writer (strict-SER)")
+                    options = []
+                    for (w, _) in matching:
+                        cond = [pos[w] < pos[tid]]
+                        for (m, _val) in writers:
+                            if m == w:
+                                continue
+                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                        options.append(z3.And(*cond))
+                    s.add(z3.Or(*options))
+            else:
+                non_matching_options = []
+                if not predicate_matches(op.predicate, k, 0):
+                    cond = [pos[w] >= pos[tid] for (w, val) in writers
+                            if val not in (None, 0)]
+                    non_matching_options.append(
+                        z3.And(*cond) if cond else z3.BoolVal(True))
+                for (w, val) in writers:
+                    if val is None or val == 0:
+                        continue
+                    if predicate_matches(op.predicate, k, val):
+                        continue
+                    cond = [pos[w] < pos[tid]]
+                    for (m, _) in writers:
+                        if m == w:
+                            continue
+                        cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                    non_matching_options.append(z3.And(*cond))
+                if not non_matching_options:
+                    return False, (
+                        f"predicate_read tx {tid} op {op_idx}: key {k} "
+                        f"not in result but every reachable value matches (strict-SER)")
+                s.add(z3.Or(*non_matching_options))
 
     # Real-time precedence: if i committed before k started, i must
     # precede k in the serial order.

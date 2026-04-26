@@ -4,12 +4,12 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-The central thesis just became quantitative for the first time. Thirty generated workloads, each shaped to expose a subtle bug class called *write skew* (see Glossary), were run through PostgreSQL in its loose setting and classified by two referees: the field-standard cycle-hunting checker, and our new constraint-solving engine. Our engine classified all thirty at the looser model. The standard tool classified twenty-seven of thirty at the *strictest* model — not because they really were, but because it couldn't reconstruct enough per-key version-ordering and defaults permissively. The original conversation with the standard tool's creator was about exactly this frontier; we now have a real number on it.
+The central thesis has a number, restated honestly after a thorough red-team pass. Yesterday's corpus of "thirty workloads" turned out to contain seven duplicates from a fixed random seed, and the bridge feeding the standard tool was quietly stripping per-transaction timing information our own engine was using — so the comparison wasn't fair. We deduplicated to thirty truly distinct workloads, fixed the bridge so both referees see the same evidence, and re-measured. Result: on those thirty distinct workloads, our constraint-solving engine detects subtle ordering conflicts in twenty-four cases that the standard cycle-hunting tool still misses, with both referees now agreeing on six. Smaller headline than yesterday, but it's defending against the actual attack the red team mounted, and the underlying mathematical claim — that no valid one-at-a-time ordering exists for these histories — was directly verified by exhaustive enumeration.
 
 ## What's coming next
-- Wait for the corpus red-team verdict, then restate or hold.
-- Begin *predicate reads* (queries asking "all rows matching this condition") — the bigger expected differentiator.
-- Keep the red-team posture: every review so far has materially changed the picture.
+- More red-team passes on the central result. This corpus survived one angle; other angles (different configuration knobs, more diverse workload shapes, larger samples) haven't been tested yet.
+- Begin *predicate reads* (queries asking "all rows matching this condition") — the genuine differentiator from the standard tool, still unbuilt.
+- Work through the remaining red-team queue across the other experiments.
 
 ## Experiments
 
@@ -104,20 +104,26 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, first quantitative result)
+### E13 — Set-theoretic inference oracle (active, central-thesis result restated honestly post-red-team)
 The experiment the whole project was originally about. From a
 conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
 Elle): can a constraint-solving approach push isolation inference
-past Elle's graph-cycle algorithms? First quantitative result on
-a real corpus: across thirty generated workloads through
-PostgreSQL in its loose setting, our engine classified all thirty
-at the expected looser model; Elle classified twenty-seven of
-thirty at the strictest model, lacking the version-ordering its
-cycle-hunt needs. A small fix landed alongside: the engine had
-ignored the case where a transaction reads back its own pending
-write. Caveat: hand-verification was only on the canonical case;
-a red-team review of the headline is running now, so treat the
-central claim as unreviewed until it lands.
+past Elle's graph-cycle algorithms? Restated result after the
+seventh consecutive red-team review: on thirty truly-distinct
+PostgreSQL-loose-mode workloads, given identical real-time
+evidence to both classifiers, our engine detects twenty-four
+ordering-conflict cycles the standard tool misses, with the
+standard tool agreeing on six. Yesterday's headline of "twenty-
+seven of thirty" was inflated by three things the red team caught:
+duplicate workloads in the corpus, a configuration-flag
+sensitivity, and — most importantly — a harness pipeline that was
+quietly denying the standard tool the timing evidence our engine
+got to use. We fixed the bridge, deduplicated the corpus, and re-
+measured. The underlying mathematical claim that the histories
+admit no valid one-at-a-time ordering was directly verified by
+brute-force enumeration. What remains unestablished by this corpus
+alone is the stronger phrasing that the standard tool *structurally
+cannot* reach this conclusion. Further red-team angles to come.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -154,6 +160,19 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — The central claim survives a thorough red-team, smaller and more honest
+The seventh red-team review landed, on yesterday's "twenty-seven of thirty" headline — the most consequential result the project has produced. As predicted, it materially changed the picture. Seven for seven now.
+
+Three weakenings came back. First, bookkeeping: of the thirty workloads in the corpus, only twenty-three were genuinely distinct. Seven were duplicates produced by the workload generator under a fixed random-seed setting, so "thirty independent data points" was inflated by about a third. Second, a configuration-knob sensitivity. The standard tool's three-out-of-thirty agreement turned out to hinge on a single boolean option; flip it the other way and the standard tool returns "strictest model" on all thirty, with zero agreement. The split was contingent on one switch.
+
+The third finding was the load-bearing one. Our *bridge* — the harness piece that translates our recorded observations into the form the standard tool consumes — was quietly throwing away per-transaction real-time information that our own engine was using. The bridge projected every workload as if all transactions began first and all committed afterward, giving the standard tool a flattened view of which transactions actually overlapped in real time. So our engine wasn't just inferring more cleverly; it was working from richer evidence the bridge had denied the standard tool. The "graph algorithms can't reach this conclusion" framing was misattributing a harness-pipeline asymmetry to a fundamental algorithmic gap.
+
+What survives is solid. We brute-forced every possible one-transaction-at-a-time ordering on every workload in the corpus and confirmed none admit a valid serial reading. So when our engine says "no valid serial ordering exists," that statement is sound. The mathematical core is intact. What this corpus doesn't establish on its own is the stronger phrasing about what the standard tool structurally can or can't do.
+
+We acted on the load-bearing finding. The bridge now passes per-transaction real-time evidence through intact. The corpus deduplicated to genuine distinct workloads. We re-measured. The honest restated headline: on thirty truly-distinct workloads, given identical evidence to both classifiers, our engine detects twenty-four ordering-conflict cases the standard tool misses; the standard tool agrees with our engine on six (up from three). The harness asymmetry accounted for about three of the originally-claimed disagreements; the remaining twenty-four are real inference-power differences that survive a fair fight. Smaller than yesterday, but defensible against the actual attack — which is the point of running the reviews.
+
+Today tested one angle. Others remain — different configuration options, more diverse workload skeletons, larger samples. The pattern of the last seven reviews suggests at least one of those will move the picture again. Predicate reads, the genuinely-novel capability versus the standard tool, also remain unbuilt; that's likely where the cleaner story lives.
 
 ### 2026-04-26 — The central claim gets its first real number, and the red-team scoreboard is striking
 The central thesis got a number against a real corpus today. Thirty small workloads shaped to expose write skew, run through PostgreSQL in its loose setting, classified by two referees — the field-standard cycle-hunting checker, and our new constraint-solving engine.

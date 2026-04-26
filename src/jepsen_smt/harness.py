@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .model import Op, OpKind, Skeleton
+from .model import Op, OpKind, Skeleton, predicate_to_sql
 
 
 # ---------- Observation type ----------
@@ -28,19 +28,18 @@ class Observation:
     """Outcome of running one Skeleton against a SUT.
 
     reads[(tid, op_idx)] = value read (None if the read failed / tx aborted)
+    predicate_reads[(tid, op_idx)] = list of (k, v) rows matching the
+        predicate at the moment of the read. Empty list means the
+        predicate matched no rows.
     aborted[tid] = True if the tx was aborted by the SUT
     final_state[key] = value visible in the DB after all commits.
-        Used by the oracle to verify committed writes actually persisted —
-        a SUT that returns reads but silently drops writes will have
-        final_state still showing initial values, exposing it as broken.
-    start_ns[tid] = wall-clock time at tx i's BEGIN, in nanoseconds.
-    commit_ns[tid] = wall-clock time at tx i's COMMIT (or rollback).
-        Together start_ns / commit_ns let E13 distinguish strict-
-        serializable from plain serializable: under strict-ser, the
-        inferred serial order must respect real-time-disjoint commits.
+    start_ns[tid] / commit_ns[tid] = wall-clock times for strict-ser
+        classification.
     """
     skeleton: Skeleton
     reads: dict[tuple[int, int], Optional[int]] = field(default_factory=dict)
+    predicate_reads: dict[tuple[int, int], list[tuple[int, int]]] = (
+        field(default_factory=dict))
     aborted: dict[int, bool] = field(default_factory=dict)
     final_state: dict[int, Optional[int]] = field(default_factory=dict)
     start_ns: dict[int, Optional[int]] = field(default_factory=dict)
@@ -177,7 +176,9 @@ def run_noop_sut(skeleton: Skeleton) -> Observation:
         for j, op in enumerate(txn.ops):
             if op.kind == OpKind.READ:
                 obs.reads[(tid, j)] = 0
-    # Final state: every key still 0 because no write persisted.
+            elif op.kind == OpKind.PREDICATE_READ:
+                # Stub returns the empty result set for any predicate.
+                obs.predicate_reads[(tid, j)] = []
     for k in range(skeleton.n_keys):
         obs.final_state[k] = 0
     return obs
@@ -294,8 +295,11 @@ def _execute_op(conn, tid: int, op_idx: int, op: Op, obs: Observation) -> None:
             obs.reads[(tid, op_idx)] = row[0] if row else None
         elif op.kind == OpKind.WRITE:
             conn.execute("UPDATE kv SET v = ? WHERE k = ?", (op.value, op.key))
+        elif op.kind == OpKind.PREDICATE_READ:
+            where = predicate_to_sql(op.predicate)
+            cur = conn.execute(f"SELECT k, v FROM kv WHERE {where} ORDER BY k")
+            obs.predicate_reads[(tid, op_idx)] = [tuple(r) for r in cur.fetchall()]
         elif op.kind == OpKind.ABORT:
-            # Handled in the commit phase.
             pass
     except sqlite3.OperationalError as e:
         obs.aborted[tid] = True
@@ -311,6 +315,10 @@ def _execute_op_pg(conn, tid: int, op_idx: int, op: Op, obs: Observation) -> Non
                 obs.reads[(tid, op_idx)] = row[0] if row else None
             elif op.kind == OpKind.WRITE:
                 cur.execute("UPDATE kv SET v = %s WHERE k = %s", (op.value, op.key))
+            elif op.kind == OpKind.PREDICATE_READ:
+                where = predicate_to_sql(op.predicate)
+                cur.execute(f"SELECT k, v FROM kv WHERE {where} ORDER BY k")
+                obs.predicate_reads[(tid, op_idx)] = [tuple(r) for r in cur.fetchall()]
             elif op.kind == OpKind.ABORT:
                 pass
     except Exception as e:  # noqa: BLE001

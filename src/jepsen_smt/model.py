@@ -31,6 +31,63 @@ class OpKind(Enum):
     READ = "r"
     WRITE = "w"
     ABORT = "abort"
+    PREDICATE_READ = "pr"
+
+
+# A predicate over (key, value) rows. Encoded as a tuple for hashability;
+# the first element is the discriminator. Field references are 'k' or 'v'.
+#
+#   ('all',)                       : every row matches
+#   ('eq', 'k'|'v', val)           : field == val
+#   ('neq', 'k'|'v', val)          : field != val
+#   ('gt', 'k'|'v', val)           : field > val
+#   ('lt', 'k'|'v', val)           : field < val
+#   ('range', 'k'|'v', lo, hi)     : lo <= field <= hi
+#   ('in_set', 'k'|'v', (v1, ...)) : field in the given set
+Predicate = tuple
+
+
+def predicate_matches(pred: Predicate, k: int, v: int) -> bool:
+    """Evaluate the predicate against a (k, v) row."""
+    if pred[0] == "all":
+        return True
+    field = k if pred[1] == "k" else v
+    op = pred[0]
+    if op == "eq":
+        return field == pred[2]
+    if op == "neq":
+        return field != pred[2]
+    if op == "gt":
+        return field > pred[2]
+    if op == "lt":
+        return field < pred[2]
+    if op == "range":
+        return pred[2] <= field <= pred[3]
+    if op == "in_set":
+        return field in pred[2]
+    raise ValueError(f"unknown predicate kind: {op}")
+
+
+def predicate_to_sql(pred: Predicate) -> str:
+    """Generate a SQL WHERE clause body (without the WHERE keyword)."""
+    if pred[0] == "all":
+        return "1 = 1"
+    col = pred[1]
+    op = pred[0]
+    if op == "eq":
+        return f"{col} = {pred[2]}"
+    if op == "neq":
+        return f"{col} <> {pred[2]}"
+    if op == "gt":
+        return f"{col} > {pred[2]}"
+    if op == "lt":
+        return f"{col} < {pred[2]}"
+    if op == "range":
+        return f"{col} BETWEEN {pred[2]} AND {pred[3]}"
+    if op == "in_set":
+        items = ", ".join(str(x) for x in pred[2])
+        return f"{col} IN ({items})"
+    raise ValueError(f"unknown predicate kind: {op}")
 
 
 @dataclass(frozen=True)
@@ -38,6 +95,7 @@ class Op:
     kind: OpKind
     key: Optional[int] = None
     value: Optional[int] = None
+    predicate: Optional[Predicate] = None
 
     @classmethod
     def r(cls, key: int) -> "Op":
@@ -50,6 +108,10 @@ class Op:
     @classmethod
     def abort(cls) -> "Op":
         return cls(OpKind.ABORT)
+
+    @classmethod
+    def pr(cls, predicate: Predicate) -> "Op":
+        return cls(OpKind.PREDICATE_READ, predicate=predicate)
 
 
 @dataclass

@@ -161,5 +161,37 @@ ABORTED_READ = Fixture(
     legal_under=(),
 )
 
-ALL = (LONG_FORK, WRITE_SKEW, READ_SKEW, G2_ITEM, LOST_UPDATE, ABORTED_READ)
+# ---------------------------------------------------------------------------
+# Phantom Read — Adya §4.4.1
+# A predicate-read sees a different set of rows on the second read of the
+# same predicate within a single transaction, because another transaction
+# committed a row matching the predicate in between. Forbidden under SI
+# (snapshot is fixed at tx start); permitted under RC.
+#
+# Encoding: T1 reads "v != 0" twice. T2 writes a previously-zero key with
+# a non-zero value. T1's second read should match the first under SI.
+# ---------------------------------------------------------------------------
+PHANTOM_READ = Fixture(
+    name="phantom-read",
+    source="Adya 1999 §4.4.1",
+    description="Predicate read returns different sets on re-read within same tx",
+    transactions=(
+        # T1 reads predicate "v != 0", then T2 commits a write,
+        # then T1 reads the predicate again. Second read should equal first
+        # under SI (snapshot fixed); may differ under RC.
+        # Op kinds: 'pr' = predicate-read with predicate tuple in position 1.
+        (1, (('pr', ('neq', 'v', 0)), ('pr', ('neq', 'v', 0)))),
+        (2, (('w', 1, 100),)),
+    ),
+    # Schedule: T1 first read at pos 0; T2 writes at pos 1; T2 commits at 2;
+    # T1 second read at pos 3; T1 commits at 4.
+    schedule=((1, 0), (2, 0), (1, 1)),
+    exhibits=("phantom-read", "G-single"),
+    violates=("SI", "SER"),
+    legal_under=("RC",),
+)
+
+
+ALL = (LONG_FORK, WRITE_SKEW, READ_SKEW, G2_ITEM,
+       LOST_UPDATE, ABORTED_READ, PHANTOM_READ)
 BY_NAME = {f.name: f for f in ALL}
