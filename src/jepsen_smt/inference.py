@@ -1,0 +1,285 @@
+"""E13: Set-theoretic / SMT-based Adya inference oracle.
+
+Given an Observation (skeleton + per-(tid, op_idx) observed reads +
+per-tx commit/abort), check which consistency models the history is
+consistent with. Returns the strongest passing model.
+
+Encoding strategy: per-tx commit_pos integer variables, distinct. For
+each observed read of (k, v) by a committed tx i, the constraint that
+v is either the initial 0 (no committed writer of k before i in the
+order) OR the most-recent committed write of k by some tx j with
+commit_pos[j] < commit_pos[i].
+
+Different consistency models add different constraints on top of this
+read-from skeleton:
+  - RC: per-read existence check, no global ordering constraint.
+  - SI: per-tx snapshot point; all reads from the same snapshot;
+        WW-conflict prevention between concurrent committed txs.
+  - SER: total order on committed txs respected by every read.
+  - Strict SER: deferred (requires real-time observability).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+import z3
+
+from .harness import Observation
+from .model import OpKind, Skeleton
+
+
+@dataclass
+class InferenceVerdict:
+    """E13's analog of ElleVerdict."""
+    strongest_consistency: Optional[str]
+    per_model: dict[str, bool]
+    notes: list[str] = field(default_factory=list)
+
+
+# ---------- Helpers shared across model checks ----------
+
+def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
+    """Yield committed tx ids that have a write of (k, v) somewhere in
+    their op list. Excludes aborted txs."""
+    for tid, txn in enumerate(sk.transactions):
+        if obs.aborted.get(tid, False):
+            continue
+        for op in txn.ops:
+            if op.kind == OpKind.WRITE and op.key == k and op.value == v:
+                yield tid
+                break  # one mention per writer is enough
+
+
+# ---------- Read-Committed ----------
+
+def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
+    """RC: every observed read must return either the initial value 0
+    or a value some committed tx wrote. No ordering required."""
+    sk = obs.skeleton
+    notes: list[str] = []
+    for (tid, op_idx), v in obs.reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        if v is None:
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+        if v == 0:
+            continue  # initial value is always RC-consistent
+        # Some committed tx must have written (op.key, v).
+        writers = list(_writers_of_key_value(sk, obs, op.key, v))
+        if not writers:
+            notes.append(
+                f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                f"no committed writer of that value")
+            return False, "; ".join(notes)
+    return True, ""
+
+
+# ---------- Snapshot Isolation ----------
+
+def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
+    """SI: there exist start_pos and commit_pos for each tx such that:
+    - start_pos[i] < commit_pos[i] for committed txs;
+    - all commit_pos distinct (total commit order);
+    - each tx i's reads come from a snapshot at start_pos[i] (the
+      most-recent committed write of each key as of start_pos[i]);
+    - WW-conflict: no two committed txs concurrently writing the same key.
+    """
+    sk = obs.skeleton
+    N = sk.n_txns
+    s = z3.Solver()
+    s.set("timeout", timeout_ms)
+    TS = max(2 * N + 4, 8)
+
+    start = [z3.Int(f"start_{i}") for i in range(N)]
+    commit = [z3.Int(f"commit_{i}") for i in range(N)]
+    for i in range(N):
+        s.add(start[i] >= 0, start[i] < TS)
+        s.add(commit[i] >= 0, commit[i] < TS)
+        if not obs.aborted.get(i, False):
+            s.add(start[i] < commit[i])
+    # All start/commit events distinct so boundary cases (commit_ts =
+    # start_ts of another tx) cannot occur — otherwise Z3 finds
+    # "almost-serial" assignments where commit_ts coincides with the
+    # next tx's start_ts and uses the boundary to claim non-visibility.
+    s.add(z3.Distinct(*(start + commit)))
+
+    # WW-conflict for committed pairs sharing a write key
+    for i in range(N):
+        for k in range(i + 1, N):
+            if obs.aborted.get(i) or obs.aborted.get(k):
+                continue
+            shared = (
+                {o.key for o in sk.transactions[i].ops if o.kind == OpKind.WRITE}
+                & {o.key for o in sk.transactions[k].ops if o.kind == OpKind.WRITE}
+            )
+            if shared:
+                s.add(z3.Not(z3.And(start[i] < commit[k],
+                                    start[k] < commit[i])))
+
+    # Read constraints: for each observed (committed) read, the value
+    # was the most-recent committed write of that key before this tx's
+    # snapshot (start_pos[i]).
+    for (tid, op_idx), v in obs.reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        if v is None:
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+
+        if v == 0:
+            # No committed writer of key op.key with non-zero value
+            # commits before start[tid].
+            forbids = []
+            for w_tid in range(N):
+                if w_tid == tid or obs.aborted.get(w_tid):
+                    continue
+                for w_op in sk.transactions[w_tid].ops:
+                    if w_op.kind == OpKind.WRITE and w_op.key == op.key \
+                            and w_op.value not in (None, 0):
+                        # If this writer commits before tid's snapshot,
+                        # tid would have seen its value, not 0.
+                        forbids.append(commit[w_tid] >= start[tid])
+                        break
+            if forbids:
+                s.add(z3.And(*forbids))
+        else:
+            # Some committed writer with value v commits before start[tid],
+            # and no other writer with a different value of op.key commits
+            # between that one and start[tid].
+            origin_options = []
+            writers_of_key = []
+            for w_tid in range(N):
+                if w_tid == tid or obs.aborted.get(w_tid):
+                    continue
+                for w_op in sk.transactions[w_tid].ops:
+                    if w_op.kind == OpKind.WRITE and w_op.key == op.key:
+                        writers_of_key.append((w_tid, w_op.value))
+                        break
+            matching = [(j, val) for (j, val) in writers_of_key if val == v]
+            if not matching:
+                return False, (
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"no committed writer of that value (SI)")
+            for j, _ in matching:
+                # j commits before tid starts AND no other writer of
+                # op.key commits between j and tid's start.
+                cond = [commit[j] < start[tid]]
+                for (m, _val) in writers_of_key:
+                    if m == j:
+                        continue
+                    cond.append(z3.Or(commit[m] <= commit[j],
+                                      commit[m] >= start[tid]))
+                origin_options.append(z3.And(*cond))
+            s.add(z3.Or(*origin_options))
+
+    r = s.check()
+    if r == z3.sat:
+        return True, ""
+    if r == z3.unsat:
+        return False, "no SI snapshot assignment exists"
+    return False, "SI check timed out"
+
+
+# ---------- Serializability ----------
+
+def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
+    """SER: there exists a total order on committed txs such that each
+    read of (k, v) by tx i sees the most-recent write of k by some
+    earlier tx in the order (or 0 if none)."""
+    sk = obs.skeleton
+    N = sk.n_txns
+    s = z3.Solver()
+    s.set("timeout", timeout_ms)
+    pos = [z3.Int(f"pos_{i}") for i in range(N)]
+    for i in range(N):
+        s.add(pos[i] >= 0, pos[i] < N)
+    s.add(z3.Distinct(*pos))
+
+    for (tid, op_idx), v in obs.reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        if v is None:
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+
+        # Writers of op.key (committed only).
+        writers_of_key = []
+        for w_tid in range(N):
+            if w_tid == tid or obs.aborted.get(w_tid):
+                continue
+            for w_op in sk.transactions[w_tid].ops:
+                if w_op.kind == OpKind.WRITE and w_op.key == op.key:
+                    writers_of_key.append((w_tid, w_op.value))
+                    break
+
+        if v == 0:
+            # No writer of op.key precedes tid in the total order with
+            # a non-zero value.
+            forbids = []
+            for (j, val) in writers_of_key:
+                if val not in (None, 0):
+                    forbids.append(pos[j] >= pos[tid])
+            if forbids:
+                s.add(z3.And(*forbids))
+        else:
+            matching = [j for (j, val) in writers_of_key if val == v]
+            if not matching:
+                return False, (
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"no committed writer (SER)")
+            options = []
+            for j in matching:
+                # j precedes tid AND no other writer of op.key sits
+                # between j and tid in the order.
+                cond = [pos[j] < pos[tid]]
+                for (m, _val) in writers_of_key:
+                    if m == j:
+                        continue
+                    cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
+                options.append(z3.And(*cond))
+            s.add(z3.Or(*options))
+
+    r = s.check()
+    if r == z3.sat:
+        return True, ""
+    if r == z3.unsat:
+        return False, "no serial order explains the reads"
+    return False, "SER check timed out"
+
+
+# ---------- Top-level classifier ----------
+
+LATTICE = [
+    ("strict-serializable", None),  # placeholder; same as ser without realtime info
+    ("serializable", check_ser),
+    ("snapshot-isolation", check_si),
+    ("read-committed", check_rc),
+]
+
+
+def classify(obs: Observation, timeout_ms: int = 5000) -> InferenceVerdict:
+    per_model: dict[str, bool] = {}
+    notes: list[str] = []
+    for name, fn in LATTICE:
+        if fn is None:
+            # Strict-serializable falls back to ser for now (no realtime obs).
+            per_model[name] = per_model.get("serializable", False)
+            continue
+        ok, why = fn(obs, timeout_ms=timeout_ms)
+        per_model[name] = ok
+        if not ok and why:
+            notes.append(f"{name}: {why}")
+
+    strongest = None
+    for name, _ in LATTICE:
+        if per_model.get(name):
+            strongest = name
+            break
+    return InferenceVerdict(
+        strongest_consistency=strongest,
+        per_model=per_model,
+        notes=notes,
+    )
