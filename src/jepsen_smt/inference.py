@@ -180,7 +180,10 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     # Predicate-read constraints. For each observed predicate read S
     # by tx i, for every key k: if (k, V) ∈ S then visible value of k
     # at snapshot is V; if k not in S, visible value at snapshot does
-    # not match the predicate.
+    # not match the predicate. Read-your-own-writes (RYOW): if tx i
+    # has a preceding write of k, the visible value for the predicate
+    # read is the reader's own latest write — a universal property of
+    # any isolation level (per RED_TEAM_PREDICATE_A finding).
     for (tid, op_idx), rows in obs.predicate_reads.items():
         if obs.aborted.get(tid, False):
             continue
@@ -189,6 +192,16 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             continue
         observed_by_key = dict(rows)  # k -> v
         for k in range(sk.n_keys):
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v is not None:
+                if k in observed_by_key:
+                    if (observed_by_key[k] != own_v
+                            or not predicate_matches(op.predicate, k, own_v)):
+                        s.add(z3.BoolVal(False))
+                else:
+                    if predicate_matches(op.predicate, k, own_v):
+                        s.add(z3.BoolVal(False))
+                continue
             writers = list(_writers_of_key(sk, obs, k, tid))
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
@@ -378,7 +391,8 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             s.add(z3.Or(*options))
 
     # Predicate-read constraints under SER: same logic as SI but using
-    # pos[] for ordering instead of start/commit.
+    # pos[] for ordering instead of start/commit. RYOW per
+    # RED_TEAM_PREDICATE_A.
     for (tid, op_idx), rows in obs.predicate_reads.items():
         if obs.aborted.get(tid, False):
             continue
@@ -387,6 +401,16 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             continue
         observed_by_key = dict(rows)
         for k in range(sk.n_keys):
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v is not None:
+                if k in observed_by_key:
+                    if (observed_by_key[k] != own_v
+                            or not predicate_matches(op.predicate, k, own_v)):
+                        s.add(z3.BoolVal(False))
+                else:
+                    if predicate_matches(op.predicate, k, own_v):
+                        s.add(z3.BoolVal(False))
+                continue
             writers = list(_writers_of_key(sk, obs, k, tid))
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
@@ -511,7 +535,8 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                 options.append(z3.And(*cond))
             s.add(z3.Or(*options))
 
-    # Predicate-read constraints (mirrors check_ser).
+    # Predicate-read constraints (mirrors check_ser). RYOW per
+    # RED_TEAM_PREDICATE_A.
     for (tid, op_idx), rows in obs.predicate_reads.items():
         if obs.aborted.get(tid, False):
             continue
@@ -520,6 +545,16 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
             continue
         observed_by_key = dict(rows)
         for k in range(sk.n_keys):
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v is not None:
+                if k in observed_by_key:
+                    if (observed_by_key[k] != own_v
+                            or not predicate_matches(op.predicate, k, own_v)):
+                        s.add(z3.BoolVal(False))
+                else:
+                    if predicate_matches(op.predicate, k, own_v):
+                        s.add(z3.BoolVal(False))
+                continue
             writers = list(_writers_of_key(sk, obs, k, tid))
             if k in observed_by_key:
                 v_obs = observed_by_key[k]

@@ -162,6 +162,43 @@
             [:r :k0 0] [:r :k1 100]]
     :time 4 :index 5}])
 
+(defn phantom-insert-points
+  "TRUE phantom: a row that didn't exist when T1 started its first
+   predicate read appears for the second one. T1's point-read
+   encoding ought to read all keys *that exist*, but how does T1
+   know which keys to point-read for keys that didn't exist when it
+   began? In SQL, this is the canonical phantom: SELECT * WHERE
+   <pred> in T1, INSERT new matching row in T2, T1 re-reads.
+   Encoding: T1 reads only k0 (the only key it knows about) on the
+   first read; T2 inserts k1; T1's second read includes k1=100. But
+   in rw-register, T1 only sees k0 on first read and k1 on second
+   read -- no point read of k1 in the *first* read. So
+   internal-cases doesn't flag (different keys, no contradiction).
+   This is the harder phantom that the predicate-aware checker
+   uniquely catches."
+  []
+  [;; T0 init: writes k0=0 only (k1 doesn't exist yet)
+   {:type :invoke :process 0 :f :txn
+    :value [[:w :k0 0]] :time -1 :index 0}
+   {:type :ok     :process 0 :f :txn
+    :value [[:w :k0 0]] :time 0 :index 1}
+   ;; T1 first predicate read in point-read form: only sees k0 (no k1
+   ;; exists yet). Second predicate read in point-read form: sees k0
+   ;; AND k1.
+   {:type :invoke :process 1 :f :txn
+    :value [[:r :k0 nil] [:r :k0 nil] [:r :k1 nil]]
+    :time 1 :index 2}
+   ;; T2 inserts k1 = 100
+   {:type :invoke :process 2 :f :txn
+    :value [[:w :k1 100]] :time 2 :index 3}
+   {:type :ok     :process 2 :f :txn
+    :value [[:w :k1 100]] :time 3 :index 4}
+   ;; T1 commits: first read saw k0=0 (only); second read saw k0=0,
+   ;; k1=100.
+   {:type :ok :process 1 :f :txn
+    :value [[:r :k0 0] [:r :k0 0] [:r :k1 100]]
+    :time 4 :index 5}])
+
 (defn phantom-history-points-v3
   "Even closer to the team's PHANTOM_READ fixture in point-read form.
    T1's invoke list mirrors return list (Elle expects this).
@@ -252,6 +289,25 @@
               cs   (rw/internal-cases hist)]
           (println "internal-cases v4:" (pr-str cs)))
         (catch Throwable t (println "ERROR:" (.getMessage t))))
+      (println "\n-- TRUE-phantom (insert) point-encoded: rw-register --")
+      (try
+        (let [hist (h/history (phantom-insert-points))
+              cs   (rw/internal-cases hist)
+              result (rw/check {:consistency-models [:strict-serializable
+                                                     :serializable
+                                                     :snapshot-isolation
+                                                     :repeatable-read
+                                                     :read-committed]
+                                :sequential-keys? true
+                                :wfr-keys? true
+                                :additional-graphs [elle-core/realtime-graph]}
+                                hist)]
+          (println "internal-cases:" (pr-str cs))
+          (println "valid?" (:valid? result))
+          (println "anomalies:" (pr-str (keys (:anomalies result))))
+          (println "result:" (pr-str result)))
+        (catch Throwable t (println "ERROR:" (.getMessage t)))))
+    (when (#{"all" "internal-x"} mode)
       (println "\n-- v4 full check: SI/SER/RR/RC --")
       (try
         (let [hist (h/history (phantom-history-points-v4))
