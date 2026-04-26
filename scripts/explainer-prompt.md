@@ -68,6 +68,17 @@ faster than random ones do.
 ## What's coming next
 [The immediate next 1-3 steps. Bullet list.]
 
+## Experiments
+[A catalog of every experiment and probe in plain English.
+One entry per item; keep it under 4 sentences each. Refresh the
+entry whenever its status changes. Format:
+
+### Name (status label) — one-line "what it asks"
+What we learned in plain English. What it currently shows. 3-4 sentences max.
+
+Status labels: pending / active / strong / weak / killed /
+overturned-kill / re-opened / post-POC / pending-review.]
+
 ## What we've learned (journal)
 [Reverse-chronological. Newest entry at top.
 Each entry has a YYYY-MM-DD heading and 3-5 sentences.

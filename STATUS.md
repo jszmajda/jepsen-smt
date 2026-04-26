@@ -4,13 +4,177 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (an "SMT solver" — see Glossary) to design test workloads that sit right on the edge of breaking the rules, on purpose. Hypothesis: clever, tailored tests will find bugs faster than random ones. Weekend-scale proof of concept, not a finished product.
 
 ## Where we are right now
-The red team partly overturned yesterday's head-to-head comparison. What survived: the judge does real work, the three databases are genuinely separate, and PostgreSQL strict really does catch the workloads. What didn't: SQLite's perfect score was its writer lock blocking the second transaction before it ran anything; and the framework classifies fake stub databases as identical to real ones. The big claim — "we can distinguish isolation implementations" — shrinks to: on workloads built to expose a known difference, the known difference shows.
+The red team has now materially changed the picture twice in two days. Yesterday it weakened a flashy headline and forced two patches into the framework. This morning it overturned a kill verdict — a probe that had narrowly knocked two experiments out at a 1.93 ratio (under our 2.0 bar) turns out to have been a small-sample, seed-specific artifact; with bigger samples the ratio is closer to five, and with more natural perturbations it goes past forty. Two experiments we had dropped are back on the active list. The second-tier picture now reads: one cleanly strong (the database matchup), one mildly strong (the engine-portfolio comparison, resurrected), one weak (the early-pruning idea), two re-opened (the locality-based methods), and two still tentatively dropped (concurrency-width, pending review). Five red-team reviews are still queued.
 
 ## What's coming next
-- Pause and pick a direction: finish the other red-team reviews; rebuild the head-to-head framework with a sharper judge; or step back and reassess the project.
-- Add a bug-injection check. Weaken one database deliberately and verify the framework notices — if it can't tell a stub from a real engine, it can't tell a buggy engine from a correct one.
+- Finish the remaining red-team reviews. The pattern of consequential overturns suggests at least one more verdict will move.
+- For the two re-opened experiments, re-run their probe with a bigger sample to confirm the overturn before investing in the experiments themselves.
+- Keep the same posture: every result — strong, weak, killed, resurrected — gets attacked before we believe it.
+
+## Experiments
+
+A plain-English catalog. Each entry: what the experiment asks, what
+we learned, and where it stands now.
+
+### E1 — Smart vs. random workload generation (strong)
+Compare workloads designed by a logic-puzzle solver against random
+workloads on the same database. The smart method finds the bug every
+time; a fair-random opponent finds it about a fifth of the time. A
+five-times advantage, above our pre-set bar of two. The original
+flashy "twenty-times" headline shrank under red-team review (random
+was unfairly weak), and we discovered the solver wasn't actually
+steering — the test shape was hand-written. We rebuilt the generator
+so the solver actually invents the test shape; the win held up.
+
+### E2 — Comparing logic-puzzle engines (strong)
+Three different engines (Z3, cvc5, Yices) get the same test problem;
+do they pick the same answer? Across twenty problems they disagree
+about half the time. The interesting nuance: Z3 is the odd one out;
+cvc5 and Yices always agree with each other. A revival story — an
+early scout had wrongly killed this experiment, then a red-team
+review of that scout pulled it back into play.
+
+### E3 — Mutation-loop search (re-opened)
+Take a workload near the bug-boundary and tweak it incrementally to
+find more bugs nearby. Originally killed by a probe at a 1.93 ratio,
+just under the 2.0 bar. A red-team review found the kill was a
+small-sample artifact — bigger samples give five-times, natural
+tweaks give forty-times. Back on the active list pending a re-run
+of the probe with a more careful sample size.
+
+### E4 — Stochastic search over workloads (re-opened)
+A random walk that probabilistically prefers buggier-looking
+workloads. Shares E3's assumption about local structure in workload
+space. Killed and restored alongside E3 by the same red-team finding.
+Pending the same probe re-run.
+
+### E5 — Targeted bug-class generation (strong)
+Can we aim the smart method at one specific kind of bug rather than
+bugs in general? When we asked for type A we got type A 100% of the
+time and type B 0% of the time, and vice-versa. Targeting works as
+designed; this also has a pending red-team review.
+
+### E6 — Concurrency-width and bug rate (tentative kill)
+Hypothesis: workloads with more transactions running concurrently
+should expose more bugs. The probe found a correlation just under
+the 0.3 bar. Likely a saturation issue — workloads with conflicts
+always show bugs and workloads without never do, regardless of
+width. Red-team review pending; if it follows the pattern of the
+last two reviews, the kill could overturn.
+
+### E7 — Manifold learning (post-POC)
+Research-direction idea: train a classifier to learn the boundary
+between legal and buggy workloads. Out of weekend scope; needs a
+labeled corpus that depends on Tier-1 results. Stubbed.
+
+### E8 — Pruning-knowledge base (weak)
+Maintain a list of workload shapes that *provably* can't expose any
+bug, and skip them. Framework is sound (zero false positives in
+cross-validation) but the prune rate is only one in seven, below our
+one-in-four bar. Adding more class definitions would raise it; at
+the current single-class scale the payoff is real but small.
+
+### E9 — Counting bug-bearing workloads (strong)
+Theoretical question, no database needed: for one small fixed
+workload shape, how many distinct legal histories exist and how
+many contain the bug? Answer: 130 legal histories total, 60 of
+which contain write skew. That's a theoretical ceiling — the best
+score any sampling method could achieve on that shape — and a
+useful sanity check for the other experiments.
+
+### E10 — Independent-checker cross-validation (post-POC)
+When our judge classifies a workload as buggy, ship the verdict to
+a totally independent checker (Elle) and see if they agree. Tooling-
+blocked — needs a Clojure environment we don't currently have. Out
+of weekend scope; stubbed.
+
+### E11 — Head-to-head database matchup (strong, with caveats)
+Run the same workloads against three databases (clean baseline,
+loose mode, strict mode) and verify they show the textbook pattern.
+Twenty-three of twenty-three matched. The red-team review weakened
+the framing — SQLite's "perfect score" was its writer-lock blocking
+the second transaction from running, not its isolation guarantee.
+We patched the judge to label that case honestly. The headline
+survives, with sharper labels and an explicit no-op-database
+control to detect future blind spots.
+
+### E12 — Multi-clock theories (post-POC)
+Research direction: distributed-database isolation depends on clock
+semantics, and an SMT encoding of those clocks could expose bugs in
+distributed systems. Thesis-chapter scale; needs cluster tooling
+we don't have. Stubbed.
+
+### E13 — Set-theoretic inference oracle (central thesis, not yet started)
+The experiment the whole project was originally about. From a
+conversation with Kyle Kingsbury (Aphyr, the creator of Jepsen and
+Elle) at a conference: can a set-theoretic / constraint-solving
+approach push the Adya isolation-inference problem further than
+Elle's graph-cycle algorithms? Given an observed history of
+transactions with their predicates, reads, and writes, infer the
+*strongest* consistency property the database demonstrated — a
+positive certification, not a bug-detection. Adds three things
+Elle doesn't currently do: predicate-level reasoning over WHERE
+clauses, quantification of how many legal serial orderings a given
+history admits, and a declarative encoding that's compositional
+across consistency models. The other experiments in this catalog
+are now best understood as infrastructure that feeds E13: they
+generate the workloads and observations the inference oracle will
+classify.
+
+### Probe P1 — Hand-encoded validation (passed)
+Tiny gate before E1: does the encoded workload, when run end-to-end,
+produce the predicted outcome on each database? All three predictions
+matched. Greenlit E1.
+
+### Probe P2 — Engine portfolio (overturned kill)
+Do three different solvers return the same answer on a test problem?
+Originally said yes (which would have killed E2). The red-team review
+found a real bug in our test code (one engine silently dropped a
+constraint) plus the test problem was too narrow. Kill overturned;
+E2 then ran with a strong result.
+
+### Probe P3 — Workload-locality clustering (overturned kill)
+Are workloads near the bug-boundary clustered together? Originally
+barely (1.93×, just under 2.0 bar). Red-team review found the kill
+was small-sample/seed-specific; bigger samples gave five-times,
+natural tweaks gave forty-times. Overturn pulled E3 and E4 back
+into play.
+
+### Probe P4 — Concurrency-width correlation (pending-review)
+Does running more transactions at once expose more bugs? Said no
+(correlation 0.286 below 0.3 bar). Red-team review currently
+running.
+
+### Probe P5 — Pruning class size (passed)
+What fraction of random workloads are obviously bug-free? About one
+in twelve, with a near-instant classifier and zero false positives
+under verification. Greenlit E8.
+
+### Probe P7 — Concurrent observability (passed)
+Can we measure the three databases differently on the same workloads?
+Yes — every workload produced measurable read-sets and the databases
+diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — A kill verdict gets overturned, two experiments come back
+
+The red team finished reviewing yesterday's "locality" scout — the one that had narrowly killed two related experiments at a 1.93 ratio, just under our 2.0 bar — and the kill verdict didn't survive. Three independent attacks all flipped it. Bigger sample at the same random seed: ratio jumped to nearly five. Sweep across ten different seeds at the original sample size: nine of the ten passed the bar, with ratios ranging from three to twenty-one. More natural test perturbations (shuffling existing operations rather than the original "flip a read into a write," which turns out to be unusually destructive): the ratio exploded past forty. Honest reading — the boundary in test-shape-space *is* locally clustered, and clustered substantially. The two experiments dropped yesterday on this scout's evidence are back on the active list.
+
+This is the second consecutive red-team review that has materially changed the picture. Yesterday it punctured a flashy headline and exposed a framework blind spot we then patched. Today it pulls two killed ideas out of the trash. The discipline is paying for itself, repeatedly — and in both directions: positive claims get deflated, negative claims get unmade.
+
+The deeper lesson is about pre-registration. Setting a numeric bar before running an experiment is good, but the *measurement* of whether you cleared the bar has its own variance. At our original sample size, the seed-to-seed wobble in this estimate was roughly ten times larger than the bar itself. The bar was reasonable; the measurement at that size couldn't tell above-bar from below-bar reliably. Future re-runs of borderline probes will use larger samples and average across seeds before calling a verdict.
+
+### 2026-04-25 — Fixes land, the headline survives in honest form, and a resurrected experiment delivers
+We acted on yesterday's red-team findings. Two concrete improvements went into the framework, then we re-ran what the red team had bruised, plus one new experiment that had been knocked out twice and was due for a real run.
+
+The first improvement was a new verdict the judge can hand down: "the test never really ran." It fires when one of the test transactions didn't get to do any reads — for example, because SQLite's database-wide writer lock blocked it from the very start. Previously these runs were lumped in with "no bug happened," which falsely credited SQLite for preventing bugs it never even had a chance to commit. Now they're plainly labeled as "we didn't actually exercise the workload here." The second improvement plugs a more embarrassing hole: the judge now asks the database directly, after every run, whether any committed writes actually stuck. A do-nothing fake database — one that returns zero for every read and silently throws away every write — used to look indistinguishable from a real, struggling PostgreSQL. Now it's clearly tagged "this database isn't persisting anything," and the framework reliably tells the two apart. We tested this with a deliberate fake stub, and it works.
+
+Re-running the three-database matchup with the sharper judge: the headline result — every single one of twenty-three workloads produced exactly the textbook outcome — survives. The numbers haven't moved. But the labels are now honest. SQLite's twenty-three perfect scores are now correctly marked "test never really ran" rather than "no bug." PostgreSQL in its loose mode shows the expected bugs. PostgreSQL in its strict mode shows the expected zero. The framework still cleanly separates the three databases — but it's now honest about what it's actually measuring in each case.
+
+A new experiment also delivered. The question: do three different logic puzzle engines actually disagree on test problems, or do they always reach the same answer? An early scout had said they always agreed, so the comparison looked pointless; a red team review of that scout found bugs in our test and overturned the kill. Run properly today, across twenty test problems and three engines, the engines disagreed on the answer roughly half the time — well above our bar for "this is a real axis of variation." The interesting nuance: one of the three engines is the odd one out, and the other two always agree with each other. So "different engines find different answers" really means "this one engine versus the other two."
+
+Why this batch matters. The red team caught a real bug in our framework and a real blind spot, and we fixed both. The earlier headline now stands on more honest footing. And an experiment that had been killed and resurrected delivered cleanly. Two days running, the discipline is paying for itself.
 
 ### 2026-04-25 — Red team strikes again, and a flashy claim shrinks
 The red team finished reviewing yesterday's three-database matchup and a chunk of the headline didn't survive. Second time the discipline has caught us inflating a result — exactly its job.

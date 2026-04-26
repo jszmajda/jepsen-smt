@@ -524,6 +524,125 @@ DB isolation actually fails in production.
 
 ---
 
+## E13 — Set-theoretic Adya/Elle inference (central-thesis experiment)
+
+> **Origin.** This is the experiment that motivated the whole project.
+> Jess and Aphyr (Kyle Kingsbury, Jepsen/Elle) discussed at a
+> conference whether set theory could be pushed against the
+> Adya-Elle isolation-inference problem. Kyle hadn't tried it. This
+> experiment is the answer.
+
+**Hypothesis.** Given an observed history — a set of transactions
+each annotated with `(predicate?, read-set, write-set, commit?)` —
+a set-theoretic / SMT encoding of the Adya dependency-graph rules
+can produce a *positive certification* of the strongest consistency
+property the SUT demonstrates, not just a negative bug-detection
+verdict. With predicates included (PL-2L), this is sharper than
+Elle's item-level inference; without quantitative compositionality
+(model-counting over compatible orderings), it produces "perfect"
+verdicts where Elle produces "consistent-with" verdicts.
+
+**Method.**
+
+The encoding works on observations, not generations:
+
+- Each transaction is a node. Per-tx integer variables
+  `start_ts[i]`, `commit_ts[i]`, `aborted[i]`.
+- Read-set R_i = {(k, v) : tx i observed read of v on key k}.
+- Write-set W_i = {(k, v) : tx i issued a committed write of v on k}.
+- Direct WR edges: T_j → T_i if (k, v) ∈ R_i ∧ (k, v) ∈ W_j ∧ ¬aborted[j].
+- Direct WW edges: T_j → T_i if W_j ∩ keys(W_i) ≠ ∅ ∧ commit_ts[j] < commit_ts[i].
+- Anti-dependency (RW) edges: T_i → T_j if some (k, v_old) ∈ R_i,
+  (k, v_new) ∈ W_j, and i did not see j's write.
+- Predicate read-set extension: a predicate-read with WHERE-clause φ
+  has read-set {(k, v) : v matches φ} — a *symbolic* set with which
+  the SMT engine reasons directly, not enumerated rows.
+
+Queries (each maps to a different consistency level):
+
+1. **Read-Committed certification.** No T_j → T_i WR edge from an
+   aborted T_j and no read of a value never written. Easy unsat
+   query.
+2. **Snapshot-Isolation certification.** A consistent snapshot point
+   exists per tx such that all reads come from committed writes
+   visible at that point. SMT existentially quantifies over
+   `snapshot_ts[i]` per tx.
+3. **Serializability certification.** A topological order over
+   committed txs exists consistent with the union of WR ∪ WW ∪ RW
+   edges — i.e., the dependency graph is acyclic. SMT checks
+   satisfiability of "exists a total order respecting all edges."
+4. **Strict-serializability certification.** Same as serializability
+   plus the order respects real-time observations (per-tx wall-clock
+   `commit_ts < other.start_ts` whenever those are observable).
+5. **Quantification (the model-counting angle).** For an observed
+   history that admits multiple legal serial orderings, count them.
+   ApproxMC over the SMT formula gives "this history admits 1
+   serial order" (perfect knowledge) vs "admits N orders, here are
+   the unforced edges" (uncertainty quantification). Elle does not
+   quantify this; we can.
+
+**Why this is the load-bearing experiment.** Every other experiment
+in this plan is about *generating* test workloads. E13 is about
+*classifying* observations — which is the actually-hard part of
+isolation testing and the part Aphyr's existing tooling does
+operationally rather than via formal inference. The project's
+original motivation was specifically whether set-theoretic /
+constraint-based inference could match or exceed Elle's
+classification power. E1–E12 produce useful test inputs; E13 is
+the experiment that answers the original question.
+
+**Why divergent.** Elle uses graph-cycle-detection on a constructed
+DSG. E13 uses constraint satisfaction over a symbolic encoding.
+Trade-offs: Elle is operational, E13 is declarative. Elle is
+item-level, E13 admits predicate-level reasoning natively. Elle
+returns a category, E13 can return a category *and* a count of
+compatible orderings (uncertainty quantification). Elle is
+production-mature; E13 is a research probe of how far the
+declarative angle can go.
+
+**Fast-fail probe (~2–3h).** Encode the 6 hand-typed textbook
+fixtures in `fixtures/textbook_anomalies.py` (Long Fork, Write Skew,
+Read Skew, G2-item, Lost Update, G1a) into the E13 encoding and ask
+the inference oracle to classify each. The encoding *must* return
+the documented verdict (`violates: SI / SER / RC` etc.) on every
+fixture. **Kills the experiment** if any fixture is misclassified —
+the encoding is unsound, restructure before scaling. Also kills it
+if the encoding takes more than ~30s to classify a 4-tx fixture —
+the SMT cost won't scale.
+
+**Success criteria.**
+- *Minimal:* the encoding correctly classifies all 6 textbook
+  fixtures; basic queries (RC / SI / SER certification) return the
+  expected verdicts on the canonical write-skew skeleton.
+- *Strong:* on a corpus of Jepsen-public histories, E13 agrees with
+  Elle on ≥ 95% of cases. On the disagreements, E13 produces
+  the more precise verdict (e.g., predicate-level distinction Elle
+  misses, or a model-count where Elle gives a category). At least
+  one history exists where E13's quantitative output (1 forced
+  order vs N free orders) is a sharper statement than Elle's
+  category.
+- *Negative is success:* on the corpus, E13 systematically
+  disagrees with Elle in a way that traces to a real *Elle bug* or
+  an under-specification in the consistency models — that's a
+  publishable finding either way.
+
+## Reframing note
+
+E13 reframes the project. The original conference question — "can
+set theory go further than Elle's graph algorithms on the Adya
+inference problem?" — is what E13 directly tests. The earlier
+experiments (E1–E12) are now best understood as *infrastructure for
+E13*: workload generators (E1–E5, E7) provide candidate histories
+for the inference oracle to classify; differential SUT testing
+(E11) provides observations to feed into E13; impossible-state KB
+(E8) and model counting (E9) are precisely the kind of sub-routines
+E13 will compose. The skeptical-review discipline (red-team) and
+oracle-fidelity work (LEGAL_BUT_DEGENERATE, write-persistence)
+ensure E13's input observations are honest.
+
+This is the experiment that justifies the project. The others
+support it.
+
 ## Sequencing & priority
 
 Three tiers, reshaped after critique. The big change: E7, E10, E12
