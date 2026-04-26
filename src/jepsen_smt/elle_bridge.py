@@ -20,7 +20,9 @@ from .model import OpKind, Skeleton
 
 
 BRIDGE_DIR = Path(__file__).parents[2] / "scripts" / "elle_bridge"
+BRIDGE_JAR = BRIDGE_DIR / "target" / "elle-bridge.jar"
 BREW_OPENJDK = Path("/opt/homebrew/opt/openjdk")
+JAVA_BIN = BREW_OPENJDK / "bin" / "java"
 
 
 @dataclass
@@ -61,16 +63,23 @@ def _env_with_brew_openjdk() -> dict:
     return env
 
 
-def classify(obs: Observation, timeout_s: float = 60.0) -> ElleVerdict:
-    """Run the Elle bridge on a single Observation; return a parsed verdict."""
-    history_json = observation_to_history_json(obs)
+def _run_bridge(input_obj: dict, timeout_s: float) -> dict | list:
+    """Run the Elle bridge uberjar with a JSON input; return parsed JSON output.
+
+    JVM startup dominates per-call cost (~50s cold), so prefer
+    classify_batch when classifying multiple histories.
+    """
+    if not BRIDGE_JAR.exists():
+        raise RuntimeError(
+            f"Elle bridge uberjar not found at {BRIDGE_JAR}. Build with:\n"
+            f"  cd {BRIDGE_DIR} && LEIN_SNAPSHOTS_IN_RELEASE=true lein uberjar"
+        )
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-        json.dump(history_json, f)
+        json.dump(input_obj, f)
         path = f.name
     try:
         proc = subprocess.run(
-            ["lein", "run", path],
-            cwd=str(BRIDGE_DIR),
+            [str(JAVA_BIN), "-jar", str(BRIDGE_JAR), path],
             env=_env_with_brew_openjdk(),
             capture_output=True,
             text=True,
@@ -82,26 +91,38 @@ def classify(obs: Observation, timeout_s: float = 60.0) -> ElleVerdict:
     if proc.returncode != 0:
         raise RuntimeError(
             f"Elle bridge failed (rc={proc.returncode}):\n"
-            f"stdout: {proc.stdout[:500]}\nstderr: {proc.stderr[:500]}"
+            f"stderr: {proc.stderr[:500]}"
         )
-
-    # The bridge prints the JSON result on its last stdout line.
     last_line = proc.stdout.strip().split("\n")[-1]
-    try:
-        result = json.loads(last_line)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            f"Elle bridge returned non-JSON last line:\n{last_line[:500]}\n{e}"
-        ) from e
+    return json.loads(last_line)
 
+
+def _parse_verdict(result: dict) -> ElleVerdict:
     per_model = {
         entry["model"].lstrip(":"): bool(entry["valid"])
         for entry in result.get("per-model", [])
     }
+    strongest = result.get("strongest-consistency")
     return ElleVerdict(
-        strongest_consistency=(
-            result.get("strongest-consistency", "").lstrip(":") or None
-        ),
+        strongest_consistency=(strongest.lstrip(":") if strongest else None),
         per_model=per_model,
         anomaly_types=[a.lstrip(":") for a in result.get("anomaly-types", [])],
     )
+
+
+def classify(obs: Observation, timeout_s: float = 120.0) -> ElleVerdict:
+    """Single-history classification. Pays full JVM startup."""
+    result = _run_bridge(observation_to_history_json(obs), timeout_s)
+    if not isinstance(result, dict):
+        raise RuntimeError(f"Expected single result, got {type(result)}")
+    return _parse_verdict(result)
+
+
+def classify_batch(observations: list[Observation],
+                   timeout_s: float = 180.0) -> list[ElleVerdict]:
+    """Batch classification. One JVM startup; iterates inside Clojure."""
+    payload = {"histories": [observation_to_history_json(o) for o in observations]}
+    results = _run_bridge(payload, timeout_s)
+    if not isinstance(results, list):
+        raise RuntimeError(f"Expected list of results, got {type(results)}")
+    return [_parse_verdict(r) for r in results]

@@ -105,7 +105,10 @@
   (let [reader (if (seq args)
                  (io/reader (first args))
                  *in*)
-        history (json/read reader)
-        elle-hist (history->elle history)
-        result (classify elle-hist)]
-    (println (json/write-str (pretty-result result)))))
+        input (json/read reader)
+        ;; If input has "histories", batch-mode; else single-mode.
+        results (if (contains? input "histories")
+                  (mapv (fn [h] (pretty-result (classify (history->elle h))))
+                        (get input "histories"))
+                  (pretty-result (classify (history->elle input))))]
+    (println (json/write-str results))))

@@ -73,8 +73,11 @@ WRITE_SKEW = Fixture(
     source="Berenson et al. 1995 §4.4 / Adya §4.2",
     description="Two txns each invalidate the other's read predicate; SI permits, SER forbids",
     transactions=(
-        (1, (('r', 1), ('r', 2), ('w', 1, 0))),  # if x+y > 0, set x=0
-        (2, (('r', 1), ('r', 2), ('w', 2, 0))),  # if x+y > 0, set y=0
+        # Distinct non-zero write values so the synthesized read values
+        # distinguish "before any write" (= 0, the initial) from
+        # "after this tx's write."
+        (1, (('r', 1), ('r', 2), ('w', 1, 100))),
+        (2, (('r', 1), ('r', 2), ('w', 2, 200))),
     ),
     schedule=((1, 0), (1, 1), (2, 0), (2, 1), (1, 2), (2, 2)),
     exhibits=("write-skew", "G2-item"),
@@ -111,8 +114,8 @@ G2_ITEM = Fixture(
     source="Adya 1999 §4.1",
     description="Anti-dependency cycle on items (two-transaction instance)",
     transactions=(
-        (1, (('r', 1), ('w', 2, 1))),
-        (2, (('r', 2), ('w', 1, 1))),
+        (1, (('r', 1), ('w', 2, 100))),
+        (2, (('r', 2), ('w', 1, 200))),
     ),
     schedule=((1, 0), (2, 0), (1, 1), (2, 1)),
     exhibits=("G2-item",),

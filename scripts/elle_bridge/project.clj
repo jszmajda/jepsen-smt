@@ -7,4 +7,6 @@
                  ; pulled in transitively under Elle's :dev profile,
                  ; so we declare it directly.
                  [spootnik/unilog "0.7.32"]]
-  :main elle-bridge.classify)
+  :main elle-bridge.classify
+  :aot [elle-bridge.classify]
+  :uberjar-name "elle-bridge.jar")
