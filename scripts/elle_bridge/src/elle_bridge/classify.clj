@@ -18,6 +18,7 @@
       \"raw\": ...}"
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
+            [elle.core :as elle-core]
             [elle.rw-register :as rw]
             [jepsen.history :as h])
   (:gen-class))
@@ -28,9 +29,10 @@
 
 (defn skel-tx->elle-pair
   "Convert one of our transactions into an [:invoke ... :ok/:fail ...]
-   pair. The :invoke has nil for read-values (not yet observed); the
-   :ok has the actual observed values."
-  [{:strs [tid aborted ops]}]
+   pair, populating :time from the harness's start_ns/commit_ns when
+   available. Time fields let Elle construct realtime ordering edges
+   between transactions whose intervals don't overlap."
+  [{:strs [tid aborted ops start_ns commit_ns]}]
   (let [filtered (filter #(not= (get % "kind") "abort") ops)
         invoke-mops (mapv (fn [op]
                             (case (get op "kind")
@@ -44,28 +46,42 @@
                                    (get op "observed")]
                               "w" [:w (key->elle (get op "key"))
                                    (get op "value")]))
-                          filtered)]
-    [{:type :invoke :process tid :f :txn :value invoke-mops}
-     {:type (if aborted :fail :ok) :process tid :f :txn :value return-mops}]))
+                          filtered)
+        invoke-op (cond-> {:type :invoke :process tid :f :txn :value invoke-mops}
+                    start_ns (assoc :time start_ns))
+        return-op (cond-> {:type (if aborted :fail :ok)
+                           :process tid :f :txn :value return-mops}
+                    commit_ns (assoc :time commit_ns))]
+    [invoke-op return-op]))
 
 (defn history->elle
-  "Convert our JSON history into an Elle history. We BEGIN every tx
-   first, then COMMIT every tx — i.e. all :invoke ops precede all
-   completion ops, mirroring the harness's BEGIN-all-then-COMMIT-all
-   driver. This gives Elle a consistent realtime view."
+  "Convert our JSON history into an Elle history. Order ops by their
+   :time field when available so Elle's realtime-graph machinery sees
+   the actual concurrency pattern. Falls back to BEGIN-all-then-
+   COMMIT-all when times are absent."
   [history]
   (let [pairs (mapv skel-tx->elle-pair (get history "transactions"))
-        invokes (mapv first pairs)
-        completions (mapv second pairs)]
-    (h/history (vec (concat invokes completions)))))
+        ops (vec (apply concat pairs))
+        ;; Sort by :time if present on every op; otherwise interleave
+        ;; invoke-then-return-by-tid (BEGIN-all then COMMIT-all).
+        ordered (if (every? :time ops)
+                  (vec (sort-by :time ops))
+                  (let [invokes (mapv first pairs)
+                        completions (mapv second pairs)]
+                    (vec (concat invokes completions))))]
+    (h/history ordered)))
 
 (defn classify-against
   "Check an Elle-formatted history against a single consistency model.
-   Returns the full Elle result for that model."
+   Returns the full Elle result for that model.
+   :additional-graphs adds realtime ordering edges based on :time fields
+   (per RED_TEAM_E13_CORPUS finding — without realtime evidence Elle
+   can't construct anti-dep edges between concurrent-looking txs)."
   [elle-history model]
   (rw/check {:consistency-models [model]
              :sequential-keys? true
-             :wfr-keys? true}
+             :wfr-keys? true
+             :additional-graphs [elle-core/realtime-graph]}
             elle-history))
 
 (def consistency-lattice

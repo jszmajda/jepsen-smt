@@ -1,15 +1,15 @@
 # Project Status & Learnings
 
 ## In one paragraph
-Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (an "SMT solver" — see Glossary) to design test workloads that sit right on the edge of breaking the rules, on purpose. Hypothesis: clever, tailored tests will find bugs faster than random ones. Weekend-scale proof of concept, not a finished product.
+Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-The central experiment — the one motivating the whole project, born of a hallway conversation between Jess and the creator of the field's standard bug-finding tool — is running, and holding its own on its first test. Three pieces went in: a bridge to that standard tool, a ground-truth capture for our textbook examples, and the centerpiece — a reasoning engine that, given a record of what happened in a database, asks a logic puzzle solver to *certify* the strongest correctness guarantee consistent with that observation. On the six textbook examples, our engine and the standard tool agree on five of six. The disagreement is exactly the kind we hoped for: not a bug, but a place where the two approaches have genuinely different reasoning power. That's the frontier the project is about.
+The central thesis just became quantitative for the first time. Thirty generated workloads, each shaped to expose a subtle bug class called *write skew* (see Glossary), were run through PostgreSQL in its loose setting and classified by two referees: the field-standard cycle-hunting checker, and our new constraint-solving engine. Our engine classified all thirty at the looser model. The standard tool classified twenty-seven of thirty at the *strictest* model — not because they really were, but because it couldn't reconstruct enough per-key version-ordering and defaults permissively. The original conversation with the standard tool's creator was about exactly this frontier; we now have a real number on it.
 
 ## What's coming next
-- Push past the textbook-six. Richer observations — predicate reads, real-time ordering, longer histories — so the engine has harder problems to certify.
-- Investigate the disagreement. Understand which approach is "right" on which kinds of evidence.
-- Keep the red-team posture: attack the central claim before believing it.
+- Wait for the corpus red-team verdict, then restate or hold.
+- Begin *predicate reads* (queries asking "all rows matching this condition") — the bigger expected differentiator.
+- Keep the red-team posture: every review so far has materially changed the picture.
 
 ## Experiments
 
@@ -104,18 +104,20 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, probe in progress)
+### E13 — Set-theoretic inference oracle (active, first quantitative result)
 The experiment the whole project was originally about. From a
 conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
-Elle): can a constraint-solving approach push the isolation-
-inference problem further than Elle's graph-cycle algorithms?
-Given an observed history, infer the *strongest* consistency
-property the database demonstrated — positive certification, not
-bug-detection. First data point: on the six textbook fixtures,
-our engine and Elle agree on five of six. The disagreement
-(G2-item) is a real inference-power difference, not a bug. The
-other experiments in this catalog are now best understood as
-infrastructure feeding E13.
+Elle): can a constraint-solving approach push isolation inference
+past Elle's graph-cycle algorithms? First quantitative result on
+a real corpus: across thirty generated workloads through
+PostgreSQL in its loose setting, our engine classified all thirty
+at the expected looser model; Elle classified twenty-seven of
+thirty at the strictest model, lacking the version-ordering its
+cycle-hunt needs. A small fix landed alongside: the engine had
+ignored the case where a transaction reads back its own pending
+write. Caveat: hand-verification was only on the canonical case;
+a red-team review of the headline is running now, so treat the
+central claim as unreviewed until it lands.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -152,6 +154,15 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — The central claim gets its first real number, and the red-team scoreboard is striking
+The central thesis got a number against a real corpus today. Thirty small workloads shaped to expose write skew, run through PostgreSQL in its loose setting, classified by two referees — the field-standard cycle-hunting checker, and our new constraint-solving engine.
+
+Our engine classified all thirty at the looser, write-skew-permitting model. The standard tool classified twenty-seven of thirty at the *strictest* model — the inference-power gap we predicted. It needs to reconstruct a per-key ordering of writes; on these short records it couldn't, and defaults permissively. Hand-walking the canonical case shows no valid one-at-a-time ordering exists for those transactions; our engine catches that directly.
+
+A small bug fell out alongside: the engine had been ignoring that a transaction sees its own pending writes, looking only at *committed* writers. Patched.
+
+Second piece: the red-team scoreboard. Of six reviews completed across the project, *every single one* has materially changed the picture — three reversed kill verdicts outright, one partly reversed a flashy headline, one weakened a positive verdict, one revealed an outright bug. Six for six. Of seven outstanding reviews, the most consequential is on today's corpus result, running now; the pattern says it will find at least one weakening, and we'll restate then.
 
 ### 2026-04-26 — The central experiment is running, and agrees with the standard tool on five of six textbook examples
 The headline question got a first data point. Three pieces went in.

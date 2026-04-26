@@ -52,16 +52,28 @@ def main(n: int, seed: int) -> int:
     )
     time.sleep(1)
 
-    # 1. Generate skeletons + run against PG
+    # 1. Generate skeletons + run against PG, deduplicating by encoding_hash
+    # (per RED_TEAM_E13_CORPUS: symbolic_witness_skeleton produces dupes
+    # under fixed seed; counting them as independent test points
+    # inflates N).
+    from jepsen_smt.campaign import _hash_skeleton
     observations = []
-    for i in range(n):
+    seen_hashes: set[str] = set()
+    attempts = 0
+    while len(observations) < n and attempts < n * 3:
+        attempts += 1
         out = symbolic_witness_skeleton(rng, target=targets[rng.randrange(2)])
         if out is None:
             continue
         sk, _, _ = out
+        h = _hash_skeleton(sk)
+        if h in seen_hashes:
+            continue
+        seen_hashes.add(h)
         obs = run_postgres(sk, isolation="REPEATABLE READ")
         observations.append(obs)
-    print(f"  collected {len(observations)} observations from PG-RR")
+    print(f"  collected {len(observations)} distinct observations "
+          f"from PG-RR ({attempts} attempts)")
 
     # 2. Classify via Elle (batch, one JVM startup)
     print("  classifying with Elle...")

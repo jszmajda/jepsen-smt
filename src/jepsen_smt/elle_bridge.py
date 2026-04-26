@@ -34,7 +34,13 @@ class ElleVerdict:
 
 def observation_to_history_json(obs: Observation) -> dict:
     """Convert a Skeleton + Observation to the JSON shape the bridge
-    expects: {transactions: [{tid, aborted, ops: [{kind, key, value, observed}]}]}.
+    expects: {transactions: [{tid, aborted, start_ns, commit_ns,
+    ops: [{kind, key, value, observed}]}]}.
+
+    start_ns and commit_ns are passed so Elle can construct realtime
+    edges. Without these the bridge's BEGIN-all-then-COMMIT-all
+    projection gives Elle an artificially flattened concurrency view
+    (per RED_TEAM_E13_CORPUS finding).
     """
     sk = obs.skeleton
     txns_json = []
@@ -51,6 +57,8 @@ def observation_to_history_json(obs: Observation) -> dict:
         txns_json.append({
             "tid": tid,
             "aborted": bool(obs.aborted.get(tid, False)),
+            "start_ns": obs.start_ns.get(tid),
+            "commit_ns": obs.commit_ns.get(tid),
             "ops": ops_json,
         })
     return {"transactions": txns_json}
