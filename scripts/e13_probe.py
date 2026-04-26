@@ -52,6 +52,7 @@ def main() -> int:
     print(f"\n{'fixture':22s}  {'Elle':22s}  {'E13':22s}  agree?")
     print("-" * 78)
     agree = 0
+    differ_details = []
     for (f, _sk, _obs), elle_v, e13_v in zip(pairs, elle_verdicts, e13_verdicts):
         elle_n = normalize(elle_v.strongest_consistency)
         e13_n = normalize(e13_v.strongest_consistency)
@@ -61,6 +62,18 @@ def main() -> int:
         marker = "OK" if ok else "DIFFER"
         print(f"  {f.name:22s}  {(elle_v.strongest_consistency or '(none)'):22s}"
               f"  {(e13_v.strongest_consistency or '(none)'):22s}  {marker}")
+        if not ok:
+            differ_details.append((f.name, elle_v, e13_v))
+
+    if differ_details:
+        print("\n--- Disagreement diagnostics ---")
+        for name, elle_v, e13_v in differ_details:
+            print(f"\n{name}:")
+            print(f"  Elle  per-model: {elle_v.per_model}")
+            print(f"  Elle  anomalies: {elle_v.anomaly_types}")
+            print(f"  E13   per-model: {e13_v.per_model}")
+            for note in e13_v.notes:
+                print(f"  E13   note: {note}")
 
     print(f"\n{agree}/{len(pairs)} fixtures match between E13 and Elle")
 

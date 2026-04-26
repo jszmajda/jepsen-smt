@@ -13,6 +13,7 @@ and which (if any) tx aborted.
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional
@@ -32,11 +33,18 @@ class Observation:
         Used by the oracle to verify committed writes actually persisted —
         a SUT that returns reads but silently drops writes will have
         final_state still showing initial values, exposing it as broken.
+    start_ns[tid] = wall-clock time at tx i's BEGIN, in nanoseconds.
+    commit_ns[tid] = wall-clock time at tx i's COMMIT (or rollback).
+        Together start_ns / commit_ns let E13 distinguish strict-
+        serializable from plain serializable: under strict-ser, the
+        inferred serial order must respect real-time-disjoint commits.
     """
     skeleton: Skeleton
     reads: dict[tuple[int, int], Optional[int]] = field(default_factory=dict)
     aborted: dict[int, bool] = field(default_factory=dict)
     final_state: dict[int, Optional[int]] = field(default_factory=dict)
+    start_ns: dict[int, Optional[int]] = field(default_factory=dict)
+    commit_ns: dict[int, Optional[int]] = field(default_factory=dict)
     sut: str = ""
     error: Optional[str] = None
 
@@ -84,11 +92,13 @@ def run_sqlite(skeleton: Skeleton, db_path: str = ":memory:") -> Observation:
             conns.append(c)
 
         for tid, _ in enumerate(skeleton.transactions):
+            obs.start_ns[tid] = time.perf_counter_ns()
             try:
                 conns[tid].execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as e:
                 obs.aborted[tid] = True
                 obs.error = f"begin tx{tid}: {e}"
+                obs.commit_ns[tid] = time.perf_counter_ns()
                 continue
             obs.aborted[tid] = False
 
@@ -108,6 +118,7 @@ def run_sqlite(skeleton: Skeleton, db_path: str = ":memory:") -> Observation:
                     conns[tid].execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+                obs.commit_ns.setdefault(tid, time.perf_counter_ns())
             else:
                 # If skeleton has explicit ABORT, rollback; else commit.
                 explicit_abort = any(o.kind == OpKind.ABORT for o in txn.ops)
@@ -117,8 +128,10 @@ def run_sqlite(skeleton: Skeleton, db_path: str = ":memory:") -> Observation:
                         obs.aborted[tid] = True
                     else:
                         conns[tid].execute("COMMIT")
+                    obs.commit_ns[tid] = time.perf_counter_ns()
                 except sqlite3.OperationalError as e:
                     obs.aborted[tid] = True
+                    obs.commit_ns[tid] = time.perf_counter_ns()
                     obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
 
         # Final-state read: visible kv state after all commits.
@@ -214,10 +227,14 @@ def run_postgres(
             obs.aborted[tid] = False
 
         max_ops = max(len(t.ops) for t in skeleton.transactions)
+        started: set[int] = set()
         for round_idx in range(max_ops):
             for tid, txn in enumerate(skeleton.transactions):
                 if round_idx >= len(txn.ops) or obs.aborted.get(tid):
                     continue
+                if tid not in started:
+                    obs.start_ns[tid] = time.perf_counter_ns()
+                    started.add(tid)
                 op = txn.ops[round_idx]
                 _execute_op_pg(conns[tid], tid, round_idx, op, obs)
 
@@ -227,6 +244,7 @@ def run_postgres(
                     conns[tid].rollback()
                 except Exception:  # noqa: BLE001
                     pass
+                obs.commit_ns.setdefault(tid, time.perf_counter_ns())
                 continue
             explicit_abort = any(o.kind == OpKind.ABORT for o in txn.ops)
             try:
@@ -235,8 +253,10 @@ def run_postgres(
                     obs.aborted[tid] = True
                 else:
                     conns[tid].commit()
+                obs.commit_ns[tid] = time.perf_counter_ns()
             except Exception as e:  # noqa: BLE001
                 obs.aborted[tid] = True
+                obs.commit_ns[tid] = time.perf_counter_ns()
                 obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
 
         # Final-state read: visible kv state after all commits. The

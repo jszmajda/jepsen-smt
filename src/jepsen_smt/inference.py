@@ -250,10 +250,97 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     return False, "SER check timed out"
 
 
+# ---------- Strict Serializability ----------
+
+def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
+    """Strict-SER: serializable AND respects real-time precedence.
+
+    A serial order on committed txs must satisfy SER's read constraints
+    AND for any pair (i, k) with commit_ns[i] < start_ns[k], the order
+    must place i before k.
+
+    If the harness didn't record real-time observations, we cannot
+    distinguish strict-ser from ser; return whatever ser says with a
+    note so callers can interpret correctly.
+    """
+    if not obs.start_ns or not obs.commit_ns:
+        ok, why = check_ser(obs, timeout_ms=timeout_ms)
+        return ok, (why or "no realtime obs; equivalent to serializable")
+
+    sk = obs.skeleton
+    N = sk.n_txns
+    s = z3.Solver()
+    s.set("timeout", timeout_ms)
+    pos = [z3.Int(f"pos_{i}") for i in range(N)]
+    for i in range(N):
+        s.add(pos[i] >= 0, pos[i] < N)
+    s.add(z3.Distinct(*pos))
+
+    # SER read constraints (same as check_ser).
+    for (tid, op_idx), v in obs.reads.items():
+        if obs.aborted.get(tid, False):
+            continue
+        if v is None:
+            continue
+        op = sk.transactions[tid].ops[op_idx]
+        writers_of_key = []
+        for w_tid in range(N):
+            if w_tid == tid or obs.aborted.get(w_tid):
+                continue
+            for w_op in sk.transactions[w_tid].ops:
+                if w_op.kind == OpKind.WRITE and w_op.key == op.key:
+                    writers_of_key.append((w_tid, w_op.value))
+                    break
+        if v == 0:
+            forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
+                       if val not in (None, 0)]
+            if forbids:
+                s.add(z3.And(*forbids))
+        else:
+            matching = [j for (j, val) in writers_of_key if val == v]
+            if not matching:
+                return False, (
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"no committed writer (strict-SER)")
+            options = []
+            for j in matching:
+                cond = [pos[j] < pos[tid]]
+                for (m, _val) in writers_of_key:
+                    if m == j:
+                        continue
+                    cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
+                options.append(z3.And(*cond))
+            s.add(z3.Or(*options))
+
+    # Real-time precedence: if i committed before k started, i must
+    # precede k in the serial order.
+    for i in range(N):
+        if obs.aborted.get(i):
+            continue
+        ci = obs.commit_ns.get(i)
+        if ci is None:
+            continue
+        for k in range(N):
+            if i == k or obs.aborted.get(k):
+                continue
+            sk_ns = obs.start_ns.get(k)
+            if sk_ns is None:
+                continue
+            if ci < sk_ns:
+                s.add(pos[i] < pos[k])
+
+    r = s.check()
+    if r == z3.sat:
+        return True, ""
+    if r == z3.unsat:
+        return False, "no real-time-respecting serial order"
+    return False, "strict-SER check timed out"
+
+
 # ---------- Top-level classifier ----------
 
 LATTICE = [
-    ("strict-serializable", None),  # placeholder; same as ser without realtime info
+    ("strict-serializable", check_strict_ser),
     ("serializable", check_ser),
     ("snapshot-isolation", check_si),
     ("read-committed", check_rc),
@@ -264,10 +351,6 @@ def classify(obs: Observation, timeout_ms: int = 5000) -> InferenceVerdict:
     per_model: dict[str, bool] = {}
     notes: list[str] = []
     for name, fn in LATTICE:
-        if fn is None:
-            # Strict-serializable falls back to ser for now (no realtime obs).
-            per_model[name] = per_model.get("serializable", False)
-            continue
         ok, why = fn(obs, timeout_ms=timeout_ms)
         per_model[name] = ok
         if not ok and why:

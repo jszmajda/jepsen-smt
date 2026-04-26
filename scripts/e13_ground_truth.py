@@ -67,6 +67,10 @@ def fixture_to_skeleton_obs(f) -> tuple[Skeleton, Observation]:
         obs.aborted[tid] = any(
             op.kind == OpKind.ABORT for op in sk.transactions[tid].ops
         )
+        # Use schedule positions as proxy real-time: these are
+        # monotonic integers, which is all strict-ser needs.
+        obs.start_ns[tid] = start_pos[tid]
+        obs.commit_ns[tid] = commit_pos[tid]
 
     for reader_tid in range(n_txns):
         for op_idx, op in enumerate(sk.transactions[reader_tid].ops):

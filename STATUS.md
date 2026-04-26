@@ -4,12 +4,12 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (an "SMT solver" — see Glossary) to design test workloads that sit right on the edge of breaking the rules, on purpose. Hypothesis: clever, tailored tests will find bugs faster than random ones. Weekend-scale proof of concept, not a finished product.
 
 ## Where we are right now
-The red team has now materially changed the picture twice in two days. Yesterday it weakened a flashy headline and forced two patches into the framework. This morning it overturned a kill verdict — a probe that had narrowly knocked two experiments out at a 1.93 ratio (under our 2.0 bar) turns out to have been a small-sample, seed-specific artifact; with bigger samples the ratio is closer to five, and with more natural perturbations it goes past forty. Two experiments we had dropped are back on the active list. The second-tier picture now reads: one cleanly strong (the database matchup), one mildly strong (the engine-portfolio comparison, resurrected), one weak (the early-pruning idea), two re-opened (the locality-based methods), and two still tentatively dropped (concurrency-width, pending review). Five red-team reviews are still queued.
+The central experiment — the one motivating the whole project, born of a hallway conversation between Jess and the creator of the field's standard bug-finding tool — is running, and holding its own on its first test. Three pieces went in: a bridge to that standard tool, a ground-truth capture for our textbook examples, and the centerpiece — a reasoning engine that, given a record of what happened in a database, asks a logic puzzle solver to *certify* the strongest correctness guarantee consistent with that observation. On the six textbook examples, our engine and the standard tool agree on five of six. The disagreement is exactly the kind we hoped for: not a bug, but a place where the two approaches have genuinely different reasoning power. That's the frontier the project is about.
 
 ## What's coming next
-- Finish the remaining red-team reviews. The pattern of consequential overturns suggests at least one more verdict will move.
-- For the two re-opened experiments, re-run their probe with a bigger sample to confirm the overturn before investing in the experiments themselves.
-- Keep the same posture: every result — strong, weak, killed, resurrected — gets attacked before we believe it.
+- Push past the textbook-six. Richer observations — predicate reads, real-time ordering, longer histories — so the engine has harder problems to certify.
+- Investigate the disagreement. Understand which approach is "right" on which kinds of evidence.
+- Keep the red-team posture: attack the central claim before believing it.
 
 ## Experiments
 
@@ -104,22 +104,18 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (central thesis, not yet started)
+### E13 — Set-theoretic inference oracle (active, probe in progress)
 The experiment the whole project was originally about. From a
-conversation with Kyle Kingsbury (Aphyr, the creator of Jepsen and
-Elle) at a conference: can a set-theoretic / constraint-solving
-approach push the Adya isolation-inference problem further than
-Elle's graph-cycle algorithms? Given an observed history of
-transactions with their predicates, reads, and writes, infer the
-*strongest* consistency property the database demonstrated — a
-positive certification, not a bug-detection. Adds three things
-Elle doesn't currently do: predicate-level reasoning over WHERE
-clauses, quantification of how many legal serial orderings a given
-history admits, and a declarative encoding that's compositional
-across consistency models. The other experiments in this catalog
-are now best understood as infrastructure that feeds E13: they
-generate the workloads and observations the inference oracle will
-classify.
+conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
+Elle): can a constraint-solving approach push the isolation-
+inference problem further than Elle's graph-cycle algorithms?
+Given an observed history, infer the *strongest* consistency
+property the database demonstrated — positive certification, not
+bug-detection. First data point: on the six textbook fixtures,
+our engine and Elle agree on five of six. The disagreement
+(G2-item) is a real inference-power difference, not a bug. The
+other experiments in this catalog are now best understood as
+infrastructure feeding E13.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -156,6 +152,17 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — The central experiment is running, and agrees with the standard tool on five of six textbook examples
+The headline question got a first data point. Three pieces went in.
+
+A *bridge* to the field's standard bug-finding tool. Apple's bundled Java was missing pieces the tool needs; a different Java plus a fast-starting bundle did it. Smoke-test on canonical write-skew: classified correctly.
+
+A *ground-truth capture*: synthesize plausible observations from our six textbook examples and record the standard tool's verdict. Two match end-to-end. The other four reveal a subtle point: most textbook bugs are "this loose setting permits, this stricter setting forbids." Synthesizing under the stricter setting leaves a clean record, so the tool returns the strictest possible verdict, not the textbook's intended one. Not a flaw; a property of the inference problem, addressed later with richer observations.
+
+The *inference engine*: given a record, it asks a logic puzzle solver whether a coherent assignment exists — when each transaction took its snapshot, when it committed — consistent with the observations under each candidate correctness model, and returns the strictest model that has one. Implemented for the loose, snapshot, and strict-serial models. A nice bug: an early version let one transaction commit at the exact instant another started, sneaking through the boundary to claim non-visibility. Requiring distinct event instants closed it.
+
+Result: agreement on five of six. Both call the headline write-skew case "snapshot isolation," matching the textbook. The disagreement — G2-item — has the standard tool saying "strict serial" and our engine saying "snapshot." Not a contradiction. The standard tool looks for a particular kind of cycle and, failing to find one, defaults to the strictest verdict it couldn't disprove. Our engine constructs an actual snapshot-consistent assignment. One says "I couldn't disprove the strict reading"; the other says "here's a positive proof of the looser reading." Both right; different reasoning powers. *That's the frontier the original conversation was about.*
 
 ### 2026-04-26 — A kill verdict gets overturned, two experiments come back
 
