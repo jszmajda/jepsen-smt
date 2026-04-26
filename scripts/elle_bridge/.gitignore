@@ -1,0 +1,3 @@
+
+# Lein build artifacts that may end up at root
+target/

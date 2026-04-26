@@ -1,5 +1,7 @@
 .venv/
 __pycache__/
+# Lein build artifacts
+scripts/elle_bridge/target/
 *.pyc
 *.pyo
 .pytest_cache/
