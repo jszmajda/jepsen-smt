@@ -49,7 +49,25 @@ def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
         for op in txn.ops:
             if op.kind == OpKind.WRITE and op.key == k and op.value == v:
                 yield tid
-                break  # one mention per writer is enough
+                break
+
+
+def _own_preceding_write(sk: Skeleton, tid: int, op_idx: int, key: int):
+    """Return the value of the latest preceding own-write of `key` by tx
+    `tid` (in program order, ops with index < op_idx), or None if no
+    such write exists.
+
+    Read-your-own-writes: every isolation level allows a tx to see its
+    own uncommitted writes. So if this read has a preceding own-write
+    of the same key, the read should match the *latest* such write.
+    """
+    latest = None
+    for j, op in enumerate(sk.transactions[tid].ops):
+        if j >= op_idx:
+            break
+        if op.kind == OpKind.WRITE and op.key == key:
+            latest = op.value
+    return latest
 
 
 # ---------- Read-Committed ----------
@@ -65,9 +83,13 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         if v is None:
             continue
         op = sk.transactions[tid].ops[op_idx]
+        # Read-your-own-writes: if tx wrote (key, v) earlier in program
+        # order, the read is satisfied regardless of isolation level.
+        own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if own_v is not None and own_v == v:
+            continue
         if v == 0:
-            continue  # initial value is always RC-consistent
-        # Some committed tx must have written (op.key, v).
+            continue
         writers = list(_writers_of_key_value(sk, obs, op.key, v))
         if not writers:
             notes.append(
@@ -121,13 +143,24 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
 
     # Read constraints: for each observed (committed) read, the value
     # was the most-recent committed write of that key before this tx's
-    # snapshot (start_pos[i]).
+    # snapshot (start_pos[i]). Read-your-own-writes short-circuits.
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
         if v is None:
             continue
         op = sk.transactions[tid].ops[op_idx]
+
+        own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if own_v is not None:
+            if own_v == v:
+                continue  # tx sees its own write; no further constraint
+            # Else: tx wrote `own_v` but read `v`; observation
+            # disagrees with read-your-own-writes (impossible under
+            # any isolation level). Mark unsat by adding a vacuous
+            # contradiction.
+            s.add(z3.BoolVal(False))
+            continue
 
         if v == 0:
             # No committed writer of key op.key with non-zero value
@@ -205,7 +238,13 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             continue
         op = sk.transactions[tid].ops[op_idx]
 
-        # Writers of op.key (committed only).
+        own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if own_v is not None:
+            if own_v == v:
+                continue
+            s.add(z3.BoolVal(False))
+            continue
+
         writers_of_key = []
         for w_tid in range(N):
             if w_tid == tid or obs.aborted.get(w_tid):
@@ -216,12 +255,8 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     break
 
         if v == 0:
-            # No writer of op.key precedes tid in the total order with
-            # a non-zero value.
-            forbids = []
-            for (j, val) in writers_of_key:
-                if val not in (None, 0):
-                    forbids.append(pos[j] >= pos[tid])
+            forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
+                       if val not in (None, 0)]
             if forbids:
                 s.add(z3.And(*forbids))
         else:
@@ -232,8 +267,6 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     f"no committed writer (SER)")
             options = []
             for j in matching:
-                # j precedes tid AND no other writer of op.key sits
-                # between j and tid in the order.
                 cond = [pos[j] < pos[tid]]
                 for (m, _val) in writers_of_key:
                     if m == j:
@@ -276,13 +309,19 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
 
-    # SER read constraints (same as check_ser).
+    # SER read constraints (same as check_ser, with read-your-own-writes).
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
         if v is None:
             continue
         op = sk.transactions[tid].ops[op_idx]
+        own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if own_v is not None:
+            if own_v == v:
+                continue
+            s.add(z3.BoolVal(False))
+            continue
         writers_of_key = []
         for w_tid in range(N):
             if w_tid == tid or obs.aborted.get(w_tid):
