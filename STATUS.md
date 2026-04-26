@@ -4,12 +4,12 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-The central thesis has a number, restated honestly after a thorough red-team pass. Yesterday's corpus of "thirty workloads" turned out to contain seven duplicates from a fixed random seed, and the bridge feeding the standard tool was quietly stripping per-transaction timing information our own engine was using — so the comparison wasn't fair. We deduplicated to thirty truly distinct workloads, fixed the bridge so both referees see the same evidence, and re-measured. Result: on those thirty distinct workloads, our constraint-solving engine detects subtle ordering conflicts in twenty-four cases that the standard cycle-hunting tool still misses, with both referees now agreeing on six. Smaller headline than yesterday, but it's defending against the actual attack the red team mounted, and the underlying mathematical claim — that no valid one-at-a-time ordering exists for these histories — was directly verified by exhaustive enumeration.
+The project is a weekend-scale research POC exploring whether a logic-puzzle solver (an "SMT solver") can do better than the field-standard tool (Elle, by the creator of the Jepsen test framework) at *inferring* what isolation guarantees a database actually demonstrated, given a record of the transactions it ran. The team's own inference oracle is called E13. Today, "predicate reads" — queries shaped like SQL `SELECT WHERE`, returning sets of matching rows — landed end-to-end across the data model, the database harness that talks to PostgreSQL/SQLite, the rule-based judge, and E13's logic-solver encoding. The "phantom read" anomaly (where a transaction asks the same question twice and gets two different answers — forbidden under "snapshot isolation," allowed under "read committed") is now correctly classified by E13 on a synthesized example. Three red-team agents (adversarial reviewers that try to break the team's claims) attacked the work from different angles in parallel. They found two real bugs (a query-injection security hole and a correctness gap where a transaction's read-of-its-own-write was misclassified) and one important sharpening of the central claim: Elle has a separate, restricted-but-real predicate checker the team had overlooked, so the differentiator is "open-universe arbitrary predicates" rather than "any predicate at all." Ten red-team reviews on the project to date, every single one materially changing the picture.
 
 ## What's coming next
-- More red-team passes on the central result. This corpus survived one angle; other angles (different configuration knobs, more diverse workload shapes, larger samples) haven't been tested yet.
-- Begin *predicate reads* (queries asking "all rows matching this condition") — the genuine differentiator from the standard tool, still unbuilt.
-- Work through the remaining red-team queue across the other experiments.
+- Wire the standard tool's restricted predicate-checker into the bridge as a second referee, so we can run our engine head-to-head against it on the workloads it can actually handle. That's the harder, fairer test of the central thesis.
+- Continue red-team passes across remaining experiments.
+- Begin exploring richer predicate workloads beyond the textbook phantom case.
 
 ## Experiments
 
@@ -104,26 +104,34 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, central-thesis result restated honestly post-red-team)
+### E13 — Set-theoretic inference oracle (active, central-thesis sharpened by predicate landing and tenth review)
 The experiment the whole project was originally about. From a
 conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
 Elle): can a constraint-solving approach push isolation inference
-past Elle's graph-cycle algorithms? Restated result after the
-seventh consecutive red-team review: on thirty truly-distinct
-PostgreSQL-loose-mode workloads, given identical real-time
-evidence to both classifiers, our engine detects twenty-four
-ordering-conflict cycles the standard tool misses, with the
-standard tool agreeing on six. Yesterday's headline of "twenty-
-seven of thirty" was inflated by three things the red team caught:
-duplicate workloads in the corpus, a configuration-flag
-sensitivity, and — most importantly — a harness pipeline that was
-quietly denying the standard tool the timing evidence our engine
-got to use. We fixed the bridge, deduplicated the corpus, and re-
-measured. The underlying mathematical claim that the histories
-admit no valid one-at-a-time ordering was directly verified by
-brute-force enumeration. What remains unestablished by this corpus
-alone is the stronger phrasing that the standard tool *structurally
-cannot* reach this conclusion. Further red-team angles to come.
+past the standard tool's graph-cycle algorithms? Two big moves
+landed today. First, *predicate reads* — queries asking "all rows
+matching this condition" — went in end-to-end, across the data
+model, the database harness, the textbook-rule judge, and the
+constraint-solving engine. A synthesized phantom-read workload
+(same question asked twice, two different answers) was correctly
+classified as evidence of the loose model, matching the textbook.
+Second, three concurrent red-team agents attacked the new
+capability and the bigger differentiator claim. Two real bugs
+fell out and were fixed: a correctness slip where a transaction's
+predicate query ignored its own pending writes, and a security
+hole where untrusted query values could be smuggled into the
+underlying database query. The most important finding was a
+sharpening of the headline. The earlier wording — "predicate
+reads are a structural differentiator from the standard tool" —
+is mostly true but slightly overclaims. The standard tool's
+default checker has zero predicate support, but the same project
+ships a separate, restricted predicate-checker that handles a
+subset of question shapes under a closed-world assumption. Honest
+restated claim: for arbitrary predicate workloads in an open
+world, our engine is the only oracle; for the restricted subset
+the other checker covers, both work. Next step is wiring that
+restricted checker into the bridge as a second referee for a
+genuinely fair head-to-head.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -160,6 +168,19 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — Predicate reads land, three agents attack in parallel, ten-for-ten on the red-team scoreboard
+Big batch today. The capability the central thesis was always supposed to lean on — *predicate reads*, queries that ask "give me all rows matching this condition" rather than "give me the row at this exact key" — went in end-to-end. Data model, database harness, textbook-rule judge, constraint-solving engine, all the way through. We synthesized a textbook *phantom read*: one transaction asks the same question twice in a row and gets two different sets of rows back, because someone else slipped a new matching row in between. The engine classified it correctly as evidence of the loose model. That's exactly what the textbook says should happen, and it's the case the underlying theory was specifically about.
+
+Then we did the discipline: three independent red-team agents, all attacking simultaneously, each from a different angle. One attacked the new logic and the constraint encoding. One attacked the plumbing — the harness, the judge, the data flow. One attacked the comparison claim against the standard tool. All three came back with substantive findings.
+
+The first agent caught a real correctness bug. A trivial single-transaction workload — write a key, then ask a predicate question that includes it — was being misclassified at the loose model when it should have been at the strictest. The cause: predicate queries weren't honoring the rule that a transaction sees its own pending writes. The point-key code already had this short-circuit; the predicate code didn't. Fixed by adding the same logic.
+
+The second agent caught two more real bugs. The first was a security hole: the piece of code that turns a predicate question into a database query was building the query by string-glueing, which means a maliciously-shaped predicate value could smuggle in arbitrary database commands. The agent demonstrated this empirically — a predicate value crafted to inject extra clauses produced a fabricated row in the result set. Fixed by validating predicate values as plain integers before building the query. The second bug: the phantom-detector was comparing predicates by raw structural equality, so two predicates that ask the same question but happen to be written differently were treated as different questions. Fixed by canonicalizing predicates before comparing them.
+
+The third agent's finding was the most important for the project's pitch. We had been claiming predicate reads are a "structural differentiator" from the standard cycle-hunting tool. That's mostly true — the standard tool's default checker has zero predicate support — but the same project ships a *separate*, fully-implemented checker specifically for a restricted predicate language under a closed-world assumption (only certain question shapes, only over a known finite set of values). The bridge wasn't wiring that one up. So the honest restated claim: for arbitrary predicate workloads in an open world, our engine is the only oracle; for the restricted subset the other checker covers, both work, and we owe a fair head-to-head. Less swaggering than yesterday's framing; more defensible.
+
+Score: ten red-team reviews completed across the project, every one materially changing the picture. Ten for ten. The pattern is striking. Tomorrow's work is the head-to-head against the restricted predicate-checker — the harder fair test of the central thesis.
 
 ### 2026-04-26 — The central claim survives a thorough red-team, smaller and more honest
 The seventh red-team review landed, on yesterday's "twenty-seven of thirty" headline — the most consequential result the project has produced. As predicted, it materially changed the picture. Seven for seven now.
@@ -305,3 +326,6 @@ Jess's research thesis was expanded into twelve small experiments, each attackin
 - **Red team** — a deliberate effort to attack our own results, trying to find ways the numbers might be misleading or the method might be cutting corners. Better that we find the holes than someone else.
 - **Smart random** — a fairer version of the random-testing baseline. Instead of generating completely arbitrary workloads, it at least uses the rough shape of the bug being hunted, so the comparison reflects what a competent engineer would actually try.
 - **Workload diversity** — how many distinct test shapes a method produces across many trials. More diversity means more independent paths to the same bug, which is a sign the method isn't just memorizing one trick.
+- **Predicate read** — a database question that asks "give me all rows matching this condition" rather than "give me the row at this exact key." The textbook theory the central experiment is built on is specifically about these questions.
+- **Phantom read** — a textbook bug where one transaction asks the same predicate question twice and gets two different sets of rows back, because someone else inserted or removed a matching row in between.
+- **Closed-world assumption** — a simplifying premise where the universe of possible values is small, fixed, and fully known in advance. Some predicate-checking algorithms only work under this premise; ours doesn't need it.

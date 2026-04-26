@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -30,20 +30,27 @@ class ElleVerdict:
     strongest_consistency: Optional[str]
     per_model: dict[str, bool]
     anomaly_types: list[str]
+    # closed-predicate verdict, if the input was translatable to its
+    # restricted predicate language. None when not supported.
+    closed_predicate_supported: bool = False
+    closed_predicate_strongest: Optional[str] = None
+    closed_predicate_per_model: dict[str, bool] = field(default_factory=dict)
+    closed_predicate_anomaly_types: list[str] = field(default_factory=list)
+    closed_predicate_unsupported_reason: Optional[str] = None
 
 
 def observation_to_history_json(obs: Observation) -> dict:
     """Convert a Skeleton + Observation to the JSON shape the bridge
-    expects: {transactions: [{tid, aborted, start_ns, commit_ns,
-    ops: [{kind, key, value, observed}]}]}.
+    expects.
 
-    start_ns and commit_ns are passed so Elle can construct realtime
-    edges. Without these the bridge's BEGIN-all-then-COMMIT-all
-    projection gives Elle an artificially flattened concurrency view
-    (per RED_TEAM_E13_CORPUS finding).
+    Per-tx fields: tid, aborted, start_ns, commit_ns, ops.
+    Per-op fields: kind, key, value, observed, predicate (if pr).
+    Top-level: predicate_reads — a flat {f"{tid}/{op_idx}": [(k, v), ...]}
+    so the closed-predicate path can locate result sets by op location.
     """
     sk = obs.skeleton
     txns_json = []
+    pr_results: dict[str, list] = {}
     for tid, txn in enumerate(sk.transactions):
         ops_json = []
         for j, op in enumerate(txn.ops):
@@ -53,7 +60,14 @@ def observation_to_history_json(obs: Observation) -> dict:
                 "value": op.value,
                 "observed": obs.reads.get((tid, j)),
             }
+            if op.predicate is not None:
+                # Predicate is a tuple; serialize as list for JSON.
+                entry["predicate"] = list(op.predicate)
             ops_json.append(entry)
+            if (tid, j) in obs.predicate_reads:
+                pr_results[f"{tid}/{j}"] = [
+                    list(row) for row in obs.predicate_reads[(tid, j)]
+                ]
         txns_json.append({
             "tid": tid,
             "aborted": bool(obs.aborted.get(tid, False)),
@@ -61,7 +75,7 @@ def observation_to_history_json(obs: Observation) -> dict:
             "commit_ns": obs.commit_ns.get(tid),
             "ops": ops_json,
         })
-    return {"transactions": txns_json}
+    return {"transactions": txns_json, "predicate_reads": pr_results}
 
 
 def _env_with_brew_openjdk() -> dict:
@@ -111,10 +125,26 @@ def _parse_verdict(result: dict) -> ElleVerdict:
         for entry in result.get("per-model", [])
     }
     strongest = result.get("strongest-consistency")
+    cp = result.get("closed-predicate") or {}
+    cp_supported = bool(cp.get("supported", False))
+    cp_strongest = cp.get("strongest-consistency") if cp_supported else None
+    cp_per_model = ({
+        entry["model"].lstrip(":"): bool(entry["valid"])
+        for entry in cp.get("per-model", [])
+    } if cp_supported else {})
+    cp_anomalies = ([a.lstrip(":") for a in cp.get("anomaly-types", [])]
+                    if cp_supported else [])
     return ElleVerdict(
         strongest_consistency=(strongest.lstrip(":") if strongest else None),
         per_model=per_model,
         anomaly_types=[a.lstrip(":") for a in result.get("anomaly-types", [])],
+        closed_predicate_supported=cp_supported,
+        closed_predicate_strongest=(
+            cp_strongest.lstrip(":") if cp_strongest else None),
+        closed_predicate_per_model=cp_per_model,
+        closed_predicate_anomaly_types=cp_anomalies,
+        closed_predicate_unsupported_reason=(
+            None if cp_supported else cp.get("reason")),
     )
 
 

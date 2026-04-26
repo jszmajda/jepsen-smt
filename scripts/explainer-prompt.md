@@ -63,7 +63,10 @@ faster than random ones do.
 [The big picture. Refresh on every update. Plain English.]
 
 ## Where we are right now
-[Current phase, latest milestone. 2-4 sentences.]
+[Current phase, latest milestone. **Must be context-free**: assume the
+reader has not read any prior journal entry, the experiments catalog,
+or any past version of this section. Spell out concepts, references,
+and prior findings explicitly. 2-4 sentences.]
 
 ## What's coming next
 [The immediate next 1-3 steps. Bullet list.]
