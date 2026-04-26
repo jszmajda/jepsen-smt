@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .harness import Observation
-from .model import OpKind, Skeleton
+from .model import OpKind, Skeleton, canonicalize_predicate
 
 
 class Verdict(Enum):
@@ -221,12 +221,16 @@ def _detect_phantom_read(obs: Observation) -> dict | None:
         if obs.aborted.get(tid, False):
             continue
         # Find pairs of predicate reads in this tx with same predicate.
+        # Predicates are compared in canonical form so that
+        # semantically-equal-but-tuple-unequal predicates ((eq,v,5)
+        # vs (range,v,5,5); (in_set,v,(1,2)) vs (in_set,v,(2,1))) match.
         pred_reads = []
         for j, op in enumerate(sk.transactions[tid].ops):
             if op.kind == OpKind.PREDICATE_READ:
                 rows = obs.predicate_reads.get((tid, j))
                 if rows is not None:
-                    pred_reads.append((j, op.predicate, rows))
+                    pred_reads.append(
+                        (j, canonicalize_predicate(op.predicate), rows))
         for i in range(len(pred_reads)):
             for k in range(i + 1, len(pred_reads)):
                 j_i, pred_i, rows_i = pred_reads[i]

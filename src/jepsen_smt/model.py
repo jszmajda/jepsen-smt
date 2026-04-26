@@ -68,26 +68,66 @@ def predicate_matches(pred: Predicate, k: int, v: int) -> bool:
     raise ValueError(f"unknown predicate kind: {op}")
 
 
+def _validate_int(x, where: str) -> int:
+    """Reject non-integer predicate values to prevent SQL injection.
+    Per RED_TEAM_PREDICATE_B: f-string interpolation of arbitrary values
+    in predicate_to_sql allowed string-injection attacks. Predicate values
+    are spec'd to be ints; enforce that contract here."""
+    if isinstance(x, bool) or not isinstance(x, int):
+        raise ValueError(
+            f"predicate value at {where} must be int, got {type(x).__name__}: {x!r}"
+        )
+    return x
+
+
 def predicate_to_sql(pred: Predicate) -> str:
-    """Generate a SQL WHERE clause body (without the WHERE keyword)."""
+    """Generate a SQL WHERE clause body (without the WHERE keyword).
+
+    All predicate values are validated as integers before interpolation,
+    eliminating the SQL-injection class. The 'col' (field) reference is
+    restricted to the literals 'k' or 'v'.
+    """
     if pred[0] == "all":
         return "1 = 1"
-    col = pred[1]
     op = pred[0]
+    col = pred[1]
+    if col not in ("k", "v"):
+        raise ValueError(f"predicate field must be 'k' or 'v', got {col!r}")
     if op == "eq":
-        return f"{col} = {pred[2]}"
+        return f"{col} = {_validate_int(pred[2], 'eq')}"
     if op == "neq":
-        return f"{col} <> {pred[2]}"
+        return f"{col} <> {_validate_int(pred[2], 'neq')}"
     if op == "gt":
-        return f"{col} > {pred[2]}"
+        return f"{col} > {_validate_int(pred[2], 'gt')}"
     if op == "lt":
-        return f"{col} < {pred[2]}"
+        return f"{col} < {_validate_int(pred[2], 'lt')}"
     if op == "range":
-        return f"{col} BETWEEN {pred[2]} AND {pred[3]}"
+        return (f"{col} BETWEEN {_validate_int(pred[2], 'range.lo')} "
+                f"AND {_validate_int(pred[3], 'range.hi')}")
     if op == "in_set":
-        items = ", ".join(str(x) for x in pred[2])
+        items = ", ".join(str(_validate_int(x, "in_set.element"))
+                          for x in pred[2])
         return f"{col} IN ({items})"
     raise ValueError(f"unknown predicate kind: {op}")
+
+
+def canonicalize_predicate(pred: Predicate) -> Predicate:
+    """Return a canonical form so semantically-equal predicates compare
+    equal as tuples. Per RED_TEAM_PREDICATE_B finding: phantom detector
+    used raw tuple equality, missing ('range', f, x, x) ≡ ('eq', f, x)
+    and ('in_set', f, (1,2)) ≡ ('in_set', f, (2,1)).
+    """
+    if not pred:
+        return pred
+    op = pred[0]
+    if op == "range" and len(pred) == 4 and pred[2] == pred[3]:
+        return ("eq", pred[1], pred[2])
+    if op == "in_set":
+        elems = tuple(sorted(set(pred[2])))
+        if len(elems) == 1:
+            return ("eq", pred[1], elems[0])
+        return ("in_set", pred[1], elems)
+    return pred
 
 
 @dataclass(frozen=True)
