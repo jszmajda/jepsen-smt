@@ -4,11 +4,11 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-This is a weekend-scale "proof of concept." The question: given a record of transactions a database actually ran, can a logic-puzzle solver (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) do a better job than the field-standard tool at inferring which correctness guarantees were delivered? The field-standard tool is *Elle*, shipped with *Jepsen*, the well-known open-source random-workload database bug-finder. The team's competing verdict-passer is *E13*. Today the team built a *boundary corpus*: twelve hand-picked workloads, each with a textbook-correct verdict, mapping where E13 and Elle's two checkers (default cycle-hunter and separately-shipped predicate-aware one) agree and diverge. E13 got all twelve right. Elle's default got seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its supported language) and got seven right. The lone disagreement is principled: under a "match everything" predicate, when a row's value changes mid-transaction, E13 flags a phantom-style anomaly and the predicate-aware checker passes — the tools define "phantom" differently (E13: any value change; the other: row presence only). The textbook formalism the central question rests on aligns with E13. Side finding: E13 ran roughly 280 times faster per case once startup is amortized — caveat that twelve small histories aren't a benchmark.
+This is a weekend-scale "proof of concept." The question: given a record of transactions a database actually ran, can a logic-puzzle solver (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) do a better job than the field-standard tool at inferring which correctness guarantees were delivered? The field-standard tool is *Elle*, shipped with *Jepsen* (the well-known random-workload database bug-finder). The team's competing verdict-passer is *E13*. Today the team built a *boundary corpus*: twelve hand-picked workloads with textbook-correct verdicts, mapping where E13 and Elle's two checkers (default cycle-hunter and predicate-aware) agree and diverge. E13: twelve for twelve. Elle's default: seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its language) and got seven right. The lone disagreement is principled: under a match-everything predicate, when a row's value changes mid-transaction, E13 flags a phantom and the predicate-aware checker passes — they define "phantom" differently (any value change versus row presence). The textbook formalism the central question rests on aligns with E13. Side finding: E13 ran roughly 280 times faster per case once startup is amortized.
 
 ## What's coming next
-- Add insert and delete operations so the harness exercises Elle's predicate checker's full supported language, unlocking classic insert-driven phantom tests.
-- Build a phantom-driving harness that produces real concurrent phantom reads against a live database, so E13's verdicts can be checked against realistic ground truth.
+- Add insert and delete operations so the harness covers Elle's predicate checker's full language, unlocking classic insert-driven phantom tests.
+- Build a phantom-driving harness producing real concurrent phantom reads against a live database, to check E13's verdicts against ground truth.
 - Generate bigger corpora and measure correctness and runtime as workloads scale.
 - Continue red-team passes on remaining experiments.
 
@@ -110,25 +110,17 @@ The experiment the whole project was originally about. From a
 conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
 Elle): can a constraint-solving approach push isolation inference
 past the standard tool's graph-cycle algorithms? This round
-mapped the boundary with twelve hand-picked workloads — phantoms
-where rows leave the match-set, value-change phantoms, predicates
-outside the supported language, self-read writes, read-only
-workloads, mixed reads, multi-transaction phantoms, aborted
-readers, match-everything predicates — each with a
-textbook-correct verdict. Scoreboard: our engine twelve for
-twelve; Elle's default seven (defaulting permissively when blind
-to predicates); the predicate-aware checker eight handled, seven
+mapped the boundary with twelve hand-picked workloads spanning
+the corner cases. Scoreboard: our engine twelve for twelve;
+Elle's default seven (defaulting permissively when blind to
+predicates); the predicate-aware checker handled eight, got seven
 right. The lone disagreement is principled: under a
 match-everything predicate, when a row's value changes
-mid-transaction, our engine flags it (matching the textbook
-formalism — any difference in returned rows counts) and the
-other checker passes (membership-only definition). For
-applications doing `SELECT *`, value changes matter. Side
-finding: roughly 280 times faster per case with startup
-amortized; caveat that twelve small histories aren't a benchmark.
-A consolidated research write-up — comparison, boundaries,
-red-team-caught bugs, open questions — now lives with the
-project.
+mid-transaction, our engine flags it (textbook formalism — any
+difference in returned rows counts) and the other passes
+(membership-only). Side finding: roughly 280 times faster per
+case once startup is amortized. A consolidated research write-up
+now lives with the project.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -167,15 +159,15 @@ diverged on a meaningful fraction. Greenlit E11.
 ## What we've learned (journal)
 
 ### 2026-04-26 — Boundary mapped: twelve for twelve, one principled disagreement
-Instead of more workloads off the same template, we built a *boundary corpus*: twelve hand-picked scenarios, each with a textbook-correct verdict, designed to map where the three referees agree and pull apart. Coverage: row-leaves-the-set phantoms, value-change phantoms, queries outside the field-standard tool's restricted predicate dialect, self-read writes, read-only workloads, mixed reads, multi-transaction phantoms, aborted readers, and "match everything" predicates.
+Instead of more workloads off the same template, we built a *boundary corpus*: twelve hand-picked scenarios with textbook-correct verdicts, mapping where the three referees agree and pull apart. Coverage spans row-leaves phantoms, value-change phantoms, predicates outside the field-standard tool's restricted dialect, self-read writes, and match-everything predicates.
 
-Our engine got all twelve right. The field-standard tool's default cycle-hunter got seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its language; it correctly abstained) and got seven right.
+Our engine: twelve for twelve. The default cycle-hunter: seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its language) and got seven right.
 
-The lone disagreement is crisp. Same workload — a row's value changes under a "match everything" predicate — split two ways. In one, the same transaction asks twice and sees two answers. In the other, three transactions cooperate to produce the same observation. All three referees handle the cross-transaction case; only our engine catches the within-one-transaction case. The predicate-aware checker treats "phantom" as membership-based — a row enters or leaves the match-set. Our engine treats it as value-based — any difference in returned rows. The academic formalism the central question rests on aligns with value-based. For applications doing the database equivalent of "give me everything," value changes matter as much as inserts and deletes.
+The lone disagreement is crisp. A row's value changes under a "match everything" predicate, split two ways. In one, the same transaction asks twice and sees two answers. In the other, three transactions cooperate to produce it. All three referees handle the cross-transaction case; only our engine catches the within-transaction case. The predicate-aware checker defines "phantom" by membership — a row enters or leaves. Ours defines it by value — any difference in returned rows. The textbook formalism the central question rests on aligns with value-based.
 
-Side finding: roughly 1450 times faster in raw wall-clock, about 280 times faster per case once startup is amortized. Caveat: twelve small histories isn't a benchmark.
+Side finding: roughly 280 times faster per case once startup is amortized; twelve small histories isn't a benchmark.
 
-Eleven red-team reviews now in the books, every one materially changing the picture: three kill-overturns, two partial overturns of strong claims, one weakening, five bugs caught and fixed. A consolidated research write-up now lives with the project — comparison, boundaries, bugs, and open questions: insert and delete support, a phantom-driving harness against a live database, bigger corpora.
+Eleven red-team reviews are in the books, every one materially changing the picture. A consolidated write-up now exists.
 
 ### 2026-04-26 — The fair head-to-head, and the verdicts agree
 Yesterday's biggest red-team finding was that the field-standard tool ships a *separate* predicate-aware checker we'd been ignoring. Today we wired it up. Every recorded workload now passes through three referees: our engine, the standard tool's default checker, and the standard tool's predicate-aware checker.

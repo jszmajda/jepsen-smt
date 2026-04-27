@@ -40,45 +40,68 @@ class InferenceVerdict:
 
 # ---------- Helpers shared across model checks ----------
 
+DELETE_SENTINEL = -1  # value used internally to mark a deleted row
+
+
+def _op_writes_key(op, k: int, v=None) -> bool:
+    """True if op is a writing op to key k (with value v, if specified).
+    Treats INSERT as equivalent to WRITE; treats DELETE as writing a
+    sentinel DELETE_SENTINEL value."""
+    if op.kind in (OpKind.WRITE, OpKind.INSERT) and op.key == k:
+        return v is None or op.value == v
+    if op.kind == OpKind.DELETE and op.key == k:
+        return v is None or v == DELETE_SENTINEL
+    return False
+
+
+def _op_write_value(op, k: int):
+    """Return the effective written value for op on key k, or None if
+    op doesn't write k."""
+    if op.kind in (OpKind.WRITE, OpKind.INSERT) and op.key == k:
+        return op.value
+    if op.kind == OpKind.DELETE and op.key == k:
+        return DELETE_SENTINEL
+    return None
+
+
 def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
     """Yield committed tx ids that have a write of (k, v) somewhere in
-    their op list. Excludes aborted txs."""
+    their op list. Excludes aborted txs. INSERT counts; DELETE counts
+    only with v=DELETE_SENTINEL."""
     for tid, txn in enumerate(sk.transactions):
         if obs.aborted.get(tid, False):
             continue
         for op in txn.ops:
-            if op.kind == OpKind.WRITE and op.key == k and op.value == v:
+            if _op_writes_key(op, k, v):
                 yield tid
                 break
 
 
 def _own_preceding_write(sk: Skeleton, tid: int, op_idx: int, key: int):
-    """Return the value of the latest preceding own-write of `key` by tx
-    `tid` (in program order, ops with index < op_idx), or None if no
-    such write exists.
-
-    Read-your-own-writes: every isolation level allows a tx to see its
-    own uncommitted writes. So if this read has a preceding own-write
-    of the same key, the read should match the *latest* such write.
-    """
+    """Return the latest preceding own-write of `key` by tx `tid` (in
+    program order, ops with index < op_idx), or None. Considers WRITE,
+    INSERT, and DELETE; for DELETE returns DELETE_SENTINEL."""
     latest = None
     for j, op in enumerate(sk.transactions[tid].ops):
         if j >= op_idx:
             break
-        if op.kind == OpKind.WRITE and op.key == key:
-            latest = op.value
+        v = _op_write_value(op, key)
+        if v is not None:
+            latest = v
     return latest
 
 
 def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
     """Yield (tid, value) for every committed tx writing `key`, excluding
-    a specified tid (typically the reader's own tid)."""
+    a specified tid. Considers WRITE, INSERT, and DELETE (DELETE yields
+    DELETE_SENTINEL)."""
     for tid, txn in enumerate(sk.transactions):
         if tid == exclude_tid or obs.aborted.get(tid, False):
             continue
         for op in txn.ops:
-            if op.kind == OpKind.WRITE and op.key == key:
-                yield (tid, op.value)
+            v = _op_write_value(op, key)
+            if v is not None:
+                yield (tid, v)
                 break
 
 

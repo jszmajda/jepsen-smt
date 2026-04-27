@@ -165,6 +165,12 @@
                                      (get op "value")]
                             :ok    [:w (key->elle (get op "key"))
                                     (get op "value")]}
+                      "insert" {:invoke [:insert (key->elle (get op "key"))
+                                         (get op "value")]
+                                :ok    [:insert (key->elle (get op "key"))
+                                        (get op "value")]}
+                      "delete" {:invoke [:delete (key->elle (get op "key"))]
+                                :ok    [:delete (key->elle (get op "key"))]}
                       "pr" (let [tp (translate-predicate (get op "predicate"))]
                              (if (= tp :elle-bridge/untranslatable)
                                :elle-bridge/untranslatable

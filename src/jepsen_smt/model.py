@@ -32,6 +32,18 @@ class OpKind(Enum):
     WRITE = "w"
     ABORT = "abort"
     PREDICATE_READ = "pr"
+    INSERT = "insert"
+    DELETE = "delete"
+
+
+# Sentinel values for the row-existence semantics used by E13's encoding
+# and the Elle bridge. UNBORN = key has never existed; DEAD = key was
+# inserted then deleted. Both are distinct from "value is 0" (which means
+# "the row exists with value zero"). The harness uses NULL (None in Python)
+# in observations to mark UNBORN, and the value None in obs.reads or
+# absence in predicate_reads' result-set to mark DEAD-or-UNBORN.
+UNBORN = "<unborn>"
+DEAD = "<dead>"
 
 
 # A predicate over (key, value) rows. Encoded as a tuple for hashability;
@@ -152,6 +164,14 @@ class Op:
     @classmethod
     def pr(cls, predicate: Predicate) -> "Op":
         return cls(OpKind.PREDICATE_READ, predicate=predicate)
+
+    @classmethod
+    def insert(cls, key: int, value: int) -> "Op":
+        return cls(OpKind.INSERT, key=key, value=value)
+
+    @classmethod
+    def delete(cls, key: int) -> "Op":
+        return cls(OpKind.DELETE, key=key)
 
 
 @dataclass
