@@ -117,6 +117,57 @@ context-free agent before being trusted. As of this writing:
   5. Predicate reads ignored read-your-own-writes (fixed via
      own-write short-circuit)
 
+## Performance
+
+Per-classifier latency on the 12-case boundary corpus:
+
+| Classifier | Total | Per case |
+|---|---|---|
+| **E13** (Z3 in-process) | **42 ms** | **3.5 ms** |
+| Elle (rw-reg + closed-pred + JVM startup) | 61.2 s | 5.1 s |
+
+Raw: E13 is 1449× faster. Amortizing the ~50s JVM startup over the 12
+cases (≈4.2s startup overhead per case), Elle's actual per-case
+classification is still ~900 ms vs E13's 3.5 ms — about **280×**.
+
+The constraint-solving encoding is tiny: per-tx integer variables for
+start, commit, and serial position; per-read constraints over those.
+Z3 dispatches in milliseconds. Graph-cycle detection has to compute
+SCCs and pattern-match against the named-anomaly catalog, even on
+histories with single-digit transactions.
+
+This is a meaningful side-finding but should be read with caveats:
+the boundary corpus has ≤3-tx histories. On larger histories Z3's
+encoding grows; Elle's graph algorithms have known polynomial bounds.
+The crossover point is empirical and unmeasured.
+
+## Where the value-vs-membership phantom distinction lives
+
+The E13-vs-closed-predicate disagreement is *intra-tx-specific*.
+Cross-tx tests confirm it:
+
+- T0 reads `:true` returning `{0:0, 1:0}`; T1 writes `key 0 = 100`,
+  commits; T2 reads `:true` returning `{0:100, 1:0}`. All three
+  classifiers (E13, rw-register, closed-predicate) say
+  strict-serializable — there's a clean serial order T0 < T1 < T2
+  consistent with the observation.
+- Same physical history but T0's two reads (one before T1 commits,
+  one after) are within a single tx: E13 says read-committed (SI
+  violation, single-snapshot broken); closed-predicate says
+  strict-serializable.
+
+closed-predicate detects phantoms via the rw-graph (anti-dep edges
+from membership-change events). Within a single tx, two `:rp` ops
+don't generate cycle-graph edges between themselves — they're both
+"observations of the universe at the tx's read time," and the graph
+construction doesn't enforce that those observations agree.
+
+E13 enforces the agreement directly: under SI, every predicate read
+in tx i must reflect the snapshot at start[i], so the (k, v) pairs
+must match.
+
+This is a genuine PL-2L coverage gap that E13 fills.
+
 ## E13's encoding, in one paragraph
 
 For each observation (skeleton + observed reads + predicate-read
