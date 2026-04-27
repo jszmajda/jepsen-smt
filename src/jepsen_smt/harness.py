@@ -163,6 +163,150 @@ _PG_ISOLATION_MAP = {
 }
 
 
+def run_postgres_scheduled(
+    skeleton: Skeleton,
+    schedule: list,
+    dsn: str = "postgresql://localhost/jepsen_smt_redteam",
+    isolation: str = "REPEATABLE READ",
+) -> Observation:
+    """Schedule-driven Postgres driver.
+
+    `schedule` is a list of events, each one of:
+      ("begin", tid)
+      ("op", tid, op_idx)        — execute the op-th operation of tx tid
+      ("commit", tid)
+      ("rollback", tid)
+
+    Unlike run_postgres (BEGIN-all-then-COMMIT-all), this lets the
+    caller interleave commits between operations of other txs — which
+    is what phantom-read tests need (T1 commits between T0's two
+    predicate reads).
+
+    Insert and delete ops are now executed against the SUT.
+    """
+    import psycopg
+    from psycopg import IsolationLevel
+
+    obs = Observation(skeleton=skeleton, sut=f"postgres-scheduled-{isolation.lower().replace(' ','-')}")
+    iso_enum = getattr(IsolationLevel, _PG_ISOLATION_MAP[isolation])
+    conns: dict[int, object] = {}
+    helper = None
+    for tid in range(skeleton.n_txns):
+        obs.aborted[tid] = False
+
+    try:
+        helper = psycopg.connect(dsn, autocommit=True)
+        with helper.cursor() as cur:
+            cur.execute("DROP TABLE IF EXISTS kv")
+            cur.execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+            # Initialize: only auto-populate keys that aren't being
+            # explicitly inserted by some tx. For simplicity, populate
+            # all 0..n_keys-1 unless there's an INSERT to that key
+            # anywhere in the skeleton.
+            inserted_keys = {
+                op.key for txn in skeleton.transactions for op in txn.ops
+                if op.kind == OpKind.INSERT
+            }
+            for k in range(skeleton.n_keys):
+                if k in inserted_keys:
+                    continue
+                cur.execute("INSERT INTO kv (k, v) VALUES (%s, 0)", (k,))
+
+        for event in schedule:
+            kind = event[0]
+            tid = event[1]
+            if kind == "begin":
+                if obs.aborted.get(tid):
+                    continue
+                c = psycopg.connect(dsn)
+                c.autocommit = True
+                with c.cursor() as cur:
+                    cur.execute("SET statement_timeout = 2000")
+                    cur.execute("SET lock_timeout = 2000")
+                c.autocommit = False
+                c.isolation_level = iso_enum
+                conns[tid] = c
+                obs.start_ns[tid] = time.perf_counter_ns()
+            elif kind == "op":
+                if obs.aborted.get(tid) or tid not in conns:
+                    continue
+                op_idx = event[2]
+                op = skeleton.transactions[tid].ops[op_idx]
+                _execute_op_pg_extended(conns[tid], tid, op_idx, op, obs)
+            elif kind == "commit":
+                if tid not in conns:
+                    continue
+                if obs.aborted.get(tid):
+                    try: conns[tid].rollback()
+                    except Exception: pass  # noqa: BLE001
+                    obs.commit_ns[tid] = time.perf_counter_ns()
+                    continue
+                try:
+                    conns[tid].commit()
+                    obs.commit_ns[tid] = time.perf_counter_ns()
+                except Exception as e:  # noqa: BLE001
+                    obs.aborted[tid] = True
+                    obs.commit_ns[tid] = time.perf_counter_ns()
+                    obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+            elif kind == "rollback":
+                if tid not in conns:
+                    continue
+                try:
+                    conns[tid].rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                obs.aborted[tid] = True
+                obs.commit_ns[tid] = time.perf_counter_ns()
+
+        # Final-state read.
+        try:
+            with helper.cursor() as cur:
+                cur.execute("SELECT k, v FROM kv")
+                for row in cur.fetchall():
+                    obs.final_state[row[0]] = row[1]
+        except Exception as e:  # noqa: BLE001
+            obs.error = (obs.error or "") + f" final-state read: {e};"
+    finally:
+        for c in conns.values():
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if helper is not None:
+            try:
+                helper.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return obs
+
+
+def _execute_op_pg_extended(conn, tid: int, op_idx: int, op: Op, obs: Observation) -> None:
+    """Like _execute_op_pg, plus INSERT and DELETE handling."""
+    try:
+        with conn.cursor() as cur:
+            if op.kind == OpKind.READ:
+                cur.execute("SELECT v FROM kv WHERE k = %s", (op.key,))
+                row = cur.fetchone()
+                obs.reads[(tid, op_idx)] = row[0] if row else None
+            elif op.kind == OpKind.WRITE:
+                cur.execute("UPDATE kv SET v = %s WHERE k = %s", (op.value, op.key))
+            elif op.kind == OpKind.INSERT:
+                cur.execute("INSERT INTO kv (k, v) VALUES (%s, %s)",
+                            (op.key, op.value))
+            elif op.kind == OpKind.DELETE:
+                cur.execute("DELETE FROM kv WHERE k = %s", (op.key,))
+            elif op.kind == OpKind.PREDICATE_READ:
+                from .model import predicate_to_sql
+                where = predicate_to_sql(op.predicate)
+                cur.execute(f"SELECT k, v FROM kv WHERE {where} ORDER BY k")
+                obs.predicate_reads[(tid, op_idx)] = [tuple(r) for r in cur.fetchall()]
+            elif op.kind == OpKind.ABORT:
+                pass
+    except Exception as e:  # noqa: BLE001
+        obs.aborted[tid] = True
+        obs.error = (obs.error or "") + f" tx{tid} op{op_idx}: {e};"
+
+
 def run_noop_sut(skeleton: Skeleton) -> Observation:
     """Reference broken SUT: returns 0 for every read, accepts every
     write silently, never aborts, and leaves the DB unchanged. Used as
