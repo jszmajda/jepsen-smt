@@ -105,6 +105,26 @@ def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
                 break
 
 
+def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
+    """Yield committed tx ids that INSERT `key`."""
+    for tid, txn in enumerate(sk.transactions):
+        if tid == exclude_tid or obs.aborted.get(tid, False):
+            continue
+        for op in txn.ops:
+            if op.kind == OpKind.INSERT and op.key == key:
+                yield tid
+                break
+
+
+def _is_initially_populated(sk: Skeleton, key: int) -> bool:
+    """True if key exists in the universe at history start. False if
+    some tx INSERTs the key (so the harness skips pre-populating it)."""
+    return not any(
+        op.kind == OpKind.INSERT and op.key == key
+        for txn in sk.transactions for op in txn.ops
+    )
+
+
 # ---------- Read-Committed ----------
 
 def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
@@ -258,8 +278,18 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     s.add(z3.Or(*options))
             else:
                 # k not in S: visible value of k at snapshot doesn't match P.
+                # OR k is unborn at the snapshot (insertable keys only).
                 non_matching_options = []
-                if not predicate_matches(op.predicate, k, 0):
+                # Option: key was unborn at the reader's snapshot (no
+                # inserter commits before start[tid]). Only applies to
+                # insertable keys — initially-populated keys always exist.
+                if not _is_initially_populated(sk, k):
+                    inserters = list(_inserters_of_key(sk, obs, k, tid))
+                    cond = [commit[ins] >= start[tid] for ins in inserters]
+                    non_matching_options.append(
+                        z3.And(*cond) if cond else z3.BoolVal(True))
+                if _is_initially_populated(sk, k) \
+                        and not predicate_matches(op.predicate, k, 0):
                     # Visible value is 0 (no committed writer before snapshot).
                     cond = []
                     for (w_tid, w_val) in writers:
@@ -459,7 +489,15 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     s.add(z3.Or(*options))
             else:
                 non_matching_options = []
-                if not predicate_matches(op.predicate, k, 0):
+                # Unborn option: insertable key not yet inserted in the
+                # serial order before tid.
+                if not _is_initially_populated(sk, k):
+                    inserters = list(_inserters_of_key(sk, obs, k, tid))
+                    cond = [pos[ins] >= pos[tid] for ins in inserters]
+                    non_matching_options.append(
+                        z3.And(*cond) if cond else z3.BoolVal(True))
+                if _is_initially_populated(sk, k) \
+                        and not predicate_matches(op.predicate, k, 0):
                     cond = [pos[w] >= pos[tid] for (w, val) in writers
                             if val not in (None, 0)]
                     non_matching_options.append(
@@ -603,7 +641,13 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                     s.add(z3.Or(*options))
             else:
                 non_matching_options = []
-                if not predicate_matches(op.predicate, k, 0):
+                if not _is_initially_populated(sk, k):
+                    inserters = list(_inserters_of_key(sk, obs, k, tid))
+                    cond = [pos[ins] >= pos[tid] for ins in inserters]
+                    non_matching_options.append(
+                        z3.And(*cond) if cond else z3.BoolVal(True))
+                if _is_initially_populated(sk, k) \
+                        and not predicate_matches(op.predicate, k, 0):
                     cond = [pos[w] >= pos[tid] for (w, val) in writers
                             if val not in (None, 0)]
                     non_matching_options.append(

@@ -212,10 +212,22 @@ def run_postgres_scheduled(
                     continue
                 cur.execute("INSERT INTO kv (k, v) VALUES (%s, 0)", (k,))
 
-        for event in schedule:
+        # Track which txs have completed (committed or rolled back) so
+        # subsequent op events for them are rejected, not silently
+        # re-executed (per RED_TEAM_PHANTOM_HARNESS finding F1: stray
+        # op after commit re-executes against an autocommit connection
+        # and overwrites prior obs.predicate_reads, fabricating
+        # phantom verdicts).
+        completed: set[int] = set()
+        for ev_idx, event in enumerate(schedule):
             kind = event[0]
             tid = event[1]
             if kind == "begin":
+                if tid in completed or tid in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: begin tx{tid} after "
+                        f"{'completion' if tid in completed else 'prior begin'};")
+                    continue
                 if obs.aborted.get(tid):
                     continue
                 c = psycopg.connect(dsn)
@@ -228,18 +240,37 @@ def run_postgres_scheduled(
                 conns[tid] = c
                 obs.start_ns[tid] = time.perf_counter_ns()
             elif kind == "op":
+                if tid in completed:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: op on completed tx{tid};")
+                    continue
                 if obs.aborted.get(tid) or tid not in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: op on tx{tid} that "
+                        f"{'is aborted' if obs.aborted.get(tid) else 'has no connection'};")
                     continue
                 op_idx = event[2]
+                if op_idx >= len(skeleton.transactions[tid].ops):
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: op_idx {op_idx} out of range "
+                        f"for tx{tid};")
+                    continue
                 op = skeleton.transactions[tid].ops[op_idx]
                 _execute_op_pg_extended(conns[tid], tid, op_idx, op, obs)
             elif kind == "commit":
+                if tid in completed:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: double commit tx{tid};")
+                    continue
                 if tid not in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: commit tx{tid} without begin;")
                     continue
                 if obs.aborted.get(tid):
                     try: conns[tid].rollback()
                     except Exception: pass  # noqa: BLE001
                     obs.commit_ns[tid] = time.perf_counter_ns()
+                    completed.add(tid)
                     continue
                 try:
                     conns[tid].commit()
@@ -248,8 +279,15 @@ def run_postgres_scheduled(
                     obs.aborted[tid] = True
                     obs.commit_ns[tid] = time.perf_counter_ns()
                     obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+                completed.add(tid)
             elif kind == "rollback":
+                if tid in completed:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: double rollback tx{tid};")
+                    continue
                 if tid not in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: rollback tx{tid} without begin;")
                     continue
                 try:
                     conns[tid].rollback()
@@ -257,6 +295,10 @@ def run_postgres_scheduled(
                     pass
                 obs.aborted[tid] = True
                 obs.commit_ns[tid] = time.perf_counter_ns()
+                completed.add(tid)
+            else:
+                obs.error = (obs.error or "") + (
+                    f" event #{ev_idx}: unknown event kind {kind!r};")
 
         # Final-state read.
         try:
