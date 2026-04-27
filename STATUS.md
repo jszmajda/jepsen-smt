@@ -4,12 +4,13 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-This is a weekend-scale "proof of concept" — a small first build to test whether an idea is worth pursuing. The question: given a record of transactions a database actually ran, can a logic-puzzle solver (an "SMT solver" — software that takes rules and tells you whether some combination of facts satisfies them all) do a better job than the field-standard tool at inferring which correctness guarantees the database delivered? The field-standard tool is *Elle*, by the creator of *Jepsen* (the open-source project that finds database bugs with random workloads). The team's competing verdict-passer is called *E13*. Today the team wired up *Elle's predicate-aware checker* — a separate, restricted-but-real component shipped with Elle that nobody had been comparing against until a red-team review (an adversarial pass attacking the team's own claims) flagged it last round. Every recorded workload is now judged by three referees side by side: E13, Elle's default checker, and Elle's predicate-aware checker. On the canonical *phantom read* — a textbook bug where one transaction asks the same set-returning question twice and gets two different answers because someone inserted a matching row in between — E13 and Elle's predicate-aware checker return the *same verdict*: "only the loosest correctness model permits this." That's the fairness test the central thesis needed: when both see the same evidence in their own native form, they agree. Outside the restricted language Elle's predicate checker accepts, only E13 returns a verdict — the real differentiator. One unexplained disagreement on a trivial "match everything" predicate is queued.
+This is a weekend-scale "proof of concept." The question: given a record of transactions a database actually ran, can a logic-puzzle solver (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) do a better job than the field-standard tool at inferring which correctness guarantees were delivered? The field-standard tool is *Elle*, shipped with *Jepsen*, the well-known open-source random-workload database bug-finder. The team's competing verdict-passer is *E13*. Today the team built a *boundary corpus*: twelve hand-picked workloads, each with a textbook-correct verdict, mapping where E13 and Elle's two checkers (default cycle-hunter and separately-shipped predicate-aware one) agree and diverge. E13 got all twelve right. Elle's default got seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its supported language) and got seven right. The lone disagreement is principled: under a "match everything" predicate, when a row's value changes mid-transaction, E13 flags a phantom-style anomaly and the predicate-aware checker passes — the tools define "phantom" differently (E13: any value change; the other: row presence only). The textbook formalism the central question rests on aligns with E13. Side finding: E13 ran roughly 280 times faster per case once startup is amortized — caveat that twelve small histories aren't a benchmark.
 
 ## What's coming next
-- Investigate the one disagreement on the trivial "match everything" predicate — figure out whether E13 is over-strict or Elle's predicate checker misses that specific phantom shape.
-- Expand to a corpus of phantom workloads with varied predicates, not just the canonical example.
-- Continue red-team passes across remaining experiments.
+- Add insert and delete operations so the harness exercises Elle's predicate checker's full supported language, unlocking classic insert-driven phantom tests.
+- Build a phantom-driving harness that produces real concurrent phantom reads against a live database, so E13's verdicts can be checked against realistic ground truth.
+- Generate bigger corpora and measure correctness and runtime as workloads scale.
+- Continue red-team passes on remaining experiments.
 
 ## Experiments
 
@@ -104,34 +105,30 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, fair head-to-head passed on canonical case)
+### E13 — Set-theoretic inference oracle (active, boundary-mapped, twelve-for-twelve)
 The experiment the whole project was originally about. From a
 conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
 Elle): can a constraint-solving approach push isolation inference
-past the standard tool's graph-cycle algorithms? Predicate reads —
-queries asking "all rows matching this condition" — landed
-end-to-end last round, across the data model, the database
-harness, the textbook-rule judge, and the constraint-solving
-engine. This round, the bridge picked up Elle's separately-shipped
-predicate-aware checker (the one a recent red-team review flagged
-as the missing fair comparison), and now every recorded workload
-can be judged by three referees side by side. On the canonical
-phantom-read workload — same predicate question asked twice, two
-different answers — our engine and Elle's predicate-aware checker
-return the *exact same verdict*: only the loosest correctness
-model permits this; the standard cycle-hunting Elle checker
-remains wrong because it doesn't reason about predicates at all.
-That agreement on identical evidence is the fair head-to-head the
-central thesis needed. On predicates outside the restricted
-language Elle's predicate checker accepts (like "value not equal
-to N"), Elle's predicate checker correctly reports "outside my
-language" and only our engine gives a verdict — the real
-differentiator territory. One outstanding disagreement on a
-trivial "match everything" predicate is queued for investigation.
-A small bridge-side bug fell out during wire-up: a list-lookup
-collision between two structurally-identical predicate reads
-returned the same result-set for both, fixed by tracking original
-indices.
+past the standard tool's graph-cycle algorithms? This round
+mapped the boundary with twelve hand-picked workloads — phantoms
+where rows leave the match-set, value-change phantoms, predicates
+outside the supported language, self-read writes, read-only
+workloads, mixed reads, multi-transaction phantoms, aborted
+readers, match-everything predicates — each with a
+textbook-correct verdict. Scoreboard: our engine twelve for
+twelve; Elle's default seven (defaulting permissively when blind
+to predicates); the predicate-aware checker eight handled, seven
+right. The lone disagreement is principled: under a
+match-everything predicate, when a row's value changes
+mid-transaction, our engine flags it (matching the textbook
+formalism — any difference in returned rows counts) and the
+other checker passes (membership-only definition). For
+applications doing `SELECT *`, value changes matter. Side
+finding: roughly 280 times faster per case with startup
+amortized; caveat that twelve small histories aren't a benchmark.
+A consolidated research write-up — comparison, boundaries,
+red-team-caught bugs, open questions — now lives with the
+project.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -168,6 +165,17 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — Boundary mapped: twelve for twelve, one principled disagreement
+Instead of more workloads off the same template, we built a *boundary corpus*: twelve hand-picked scenarios, each with a textbook-correct verdict, designed to map where the three referees agree and pull apart. Coverage: row-leaves-the-set phantoms, value-change phantoms, queries outside the field-standard tool's restricted predicate dialect, self-read writes, read-only workloads, mixed reads, multi-transaction phantoms, aborted readers, and "match everything" predicates.
+
+Our engine got all twelve right. The field-standard tool's default cycle-hunter got seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its language; it correctly abstained) and got seven right.
+
+The lone disagreement is crisp. Same workload — a row's value changes under a "match everything" predicate — split two ways. In one, the same transaction asks twice and sees two answers. In the other, three transactions cooperate to produce the same observation. All three referees handle the cross-transaction case; only our engine catches the within-one-transaction case. The predicate-aware checker treats "phantom" as membership-based — a row enters or leaves the match-set. Our engine treats it as value-based — any difference in returned rows. The academic formalism the central question rests on aligns with value-based. For applications doing the database equivalent of "give me everything," value changes matter as much as inserts and deletes.
+
+Side finding: roughly 1450 times faster in raw wall-clock, about 280 times faster per case once startup is amortized. Caveat: twelve small histories isn't a benchmark.
+
+Eleven red-team reviews now in the books, every one materially changing the picture: three kill-overturns, two partial overturns of strong claims, one weakening, five bugs caught and fixed. A consolidated research write-up now lives with the project — comparison, boundaries, bugs, and open questions: insert and delete support, a phantom-driving harness against a live database, bigger corpora.
 
 ### 2026-04-26 — The fair head-to-head, and the verdicts agree
 Yesterday's biggest red-team finding was that the field-standard tool ships a *separate* predicate-aware checker we'd been ignoring. Today we wired it up. Every recorded workload now passes through three referees: our engine, the standard tool's default checker, and the standard tool's predicate-aware checker.
