@@ -4,12 +4,12 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-The project is a weekend-scale research POC exploring whether a logic-puzzle solver (an "SMT solver") can do better than the field-standard tool (Elle, by the creator of the Jepsen test framework) at *inferring* what isolation guarantees a database actually demonstrated, given a record of the transactions it ran. The team's own inference oracle is called E13. Today, "predicate reads" — queries shaped like SQL `SELECT WHERE`, returning sets of matching rows — landed end-to-end across the data model, the database harness that talks to PostgreSQL/SQLite, the rule-based judge, and E13's logic-solver encoding. The "phantom read" anomaly (where a transaction asks the same question twice and gets two different answers — forbidden under "snapshot isolation," allowed under "read committed") is now correctly classified by E13 on a synthesized example. Three red-team agents (adversarial reviewers that try to break the team's claims) attacked the work from different angles in parallel. They found two real bugs (a query-injection security hole and a correctness gap where a transaction's read-of-its-own-write was misclassified) and one important sharpening of the central claim: Elle has a separate, restricted-but-real predicate checker the team had overlooked, so the differentiator is "open-universe arbitrary predicates" rather than "any predicate at all." Ten red-team reviews on the project to date, every single one materially changing the picture.
+This is a weekend-scale "proof of concept" — a small first build to test whether an idea is worth pursuing. The question: given a record of transactions a database actually ran, can a logic-puzzle solver (an "SMT solver" — software that takes rules and tells you whether some combination of facts satisfies them all) do a better job than the field-standard tool at inferring which correctness guarantees the database delivered? The field-standard tool is *Elle*, by the creator of *Jepsen* (the open-source project that finds database bugs with random workloads). The team's competing verdict-passer is called *E13*. Today the team wired up *Elle's predicate-aware checker* — a separate, restricted-but-real component shipped with Elle that nobody had been comparing against until a red-team review (an adversarial pass attacking the team's own claims) flagged it last round. Every recorded workload is now judged by three referees side by side: E13, Elle's default checker, and Elle's predicate-aware checker. On the canonical *phantom read* — a textbook bug where one transaction asks the same set-returning question twice and gets two different answers because someone inserted a matching row in between — E13 and Elle's predicate-aware checker return the *same verdict*: "only the loosest correctness model permits this." That's the fairness test the central thesis needed: when both see the same evidence in their own native form, they agree. Outside the restricted language Elle's predicate checker accepts, only E13 returns a verdict — the real differentiator. One unexplained disagreement on a trivial "match everything" predicate is queued.
 
 ## What's coming next
-- Wire the standard tool's restricted predicate-checker into the bridge as a second referee, so we can run our engine head-to-head against it on the workloads it can actually handle. That's the harder, fairer test of the central thesis.
+- Investigate the one disagreement on the trivial "match everything" predicate — figure out whether E13 is over-strict or Elle's predicate checker misses that specific phantom shape.
+- Expand to a corpus of phantom workloads with varied predicates, not just the canonical example.
 - Continue red-team passes across remaining experiments.
-- Begin exploring richer predicate workloads beyond the textbook phantom case.
 
 ## Experiments
 
@@ -104,34 +104,34 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, central-thesis sharpened by predicate landing and tenth review)
+### E13 — Set-theoretic inference oracle (active, fair head-to-head passed on canonical case)
 The experiment the whole project was originally about. From a
 conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
 Elle): can a constraint-solving approach push isolation inference
-past the standard tool's graph-cycle algorithms? Two big moves
-landed today. First, *predicate reads* — queries asking "all rows
-matching this condition" — went in end-to-end, across the data
-model, the database harness, the textbook-rule judge, and the
-constraint-solving engine. A synthesized phantom-read workload
-(same question asked twice, two different answers) was correctly
-classified as evidence of the loose model, matching the textbook.
-Second, three concurrent red-team agents attacked the new
-capability and the bigger differentiator claim. Two real bugs
-fell out and were fixed: a correctness slip where a transaction's
-predicate query ignored its own pending writes, and a security
-hole where untrusted query values could be smuggled into the
-underlying database query. The most important finding was a
-sharpening of the headline. The earlier wording — "predicate
-reads are a structural differentiator from the standard tool" —
-is mostly true but slightly overclaims. The standard tool's
-default checker has zero predicate support, but the same project
-ships a separate, restricted predicate-checker that handles a
-subset of question shapes under a closed-world assumption. Honest
-restated claim: for arbitrary predicate workloads in an open
-world, our engine is the only oracle; for the restricted subset
-the other checker covers, both work. Next step is wiring that
-restricted checker into the bridge as a second referee for a
-genuinely fair head-to-head.
+past the standard tool's graph-cycle algorithms? Predicate reads —
+queries asking "all rows matching this condition" — landed
+end-to-end last round, across the data model, the database
+harness, the textbook-rule judge, and the constraint-solving
+engine. This round, the bridge picked up Elle's separately-shipped
+predicate-aware checker (the one a recent red-team review flagged
+as the missing fair comparison), and now every recorded workload
+can be judged by three referees side by side. On the canonical
+phantom-read workload — same predicate question asked twice, two
+different answers — our engine and Elle's predicate-aware checker
+return the *exact same verdict*: only the loosest correctness
+model permits this; the standard cycle-hunting Elle checker
+remains wrong because it doesn't reason about predicates at all.
+That agreement on identical evidence is the fair head-to-head the
+central thesis needed. On predicates outside the restricted
+language Elle's predicate checker accepts (like "value not equal
+to N"), Elle's predicate checker correctly reports "outside my
+language" and only our engine gives a verdict — the real
+differentiator territory. One outstanding disagreement on a
+trivial "match everything" predicate is queued for investigation.
+A small bridge-side bug fell out during wire-up: a list-lookup
+collision between two structurally-identical predicate reads
+returned the same result-set for both, fixed by tracking original
+indices.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -168,6 +168,21 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-26 — The fair head-to-head, and the verdicts agree
+Yesterday's biggest red-team finding was that the field-standard tool ships a *separate* predicate-aware checker we'd been ignoring. Today we wired it up. Every recorded workload now passes through three referees: our engine, the standard tool's default checker, and the standard tool's predicate-aware checker.
+
+A small translator handles the language gap. Our predicates are flexible ("equals N," "not equal," "greater than," "match everything"); the predicate-aware referee accepts only a subset. The bridge translates what it can and flags the rest as untranslatable, after which that referee returns "not supported."
+
+The headline is the canonical phantom: a transaction asks "give me everything where value equals one hundred," someone inserts a matching row, the transaction asks again and gets a bigger set. Three verdicts. Our engine: only the loosest model. Default cycle-hunter: strictest possible — without predicate vision it sees no conflict. Wrong answer. Predicate-aware referee: read-committed only, with a specific cycle flagged. Our engine and the predicate-aware referee land in the *same place* on the *same evidence*. The fairness test cleared.
+
+On predicates outside the supported subset — we tried "not equal to a hundred" — only our engine returns a verdict; the predicate-aware referee correctly abstains. The real differentiator territory.
+
+One disagreement is queued. On the trivial "match everything" predicate, our engine flags a phantom while the predicate-aware referee passes. Either we're over-strict or it misses this shape.
+
+A small bug fell out: the first cut identified predicate reads by list-lookup, and two structurally-identical reads collided onto the same hit. Fixed by tracking original position.
+
+Yesterday's honest claim — "for arbitrary predicates we're the only oracle; for the restricted subset, both work" — is now demonstrated rather than asserted.
 
 ### 2026-04-26 — Predicate reads land, three agents attack in parallel, ten-for-ten on the red-team scoreboard
 Big batch today. The capability the central thesis was always supposed to lean on — *predicate reads*, queries that ask "give me all rows matching this condition" rather than "give me the row at this exact key" — went in end-to-end. Data model, database harness, textbook-rule judge, constraint-solving engine, all the way through. We synthesized a textbook *phantom read*: one transaction asks the same question twice in a row and gets two different sets of rows back, because someone else slipped a new matching row in between. The engine classified it correctly as evidence of the loose model. That's exactly what the textbook says should happen, and it's the case the underlying theory was specifically about.
