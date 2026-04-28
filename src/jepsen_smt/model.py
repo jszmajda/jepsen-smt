@@ -283,12 +283,16 @@ class SIEncoding:
                     ))
 
         # SI write-write conflict prevention: two committed concurrent
-        # transactions cannot both write the same key.
+        # transactions cannot both write the same key. Includes WRITE,
+        # INSERT, and DELETE — concurrent INSERTs of the same key, or
+        # an INSERT/DELETE pair, also conflict (per
+        # RED_TEAM_INSERT_DELETE recommendation 2).
+        _WRITING_KINDS = (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
         for i in range(N):
             for k in range(i + 1, N):
                 shared = (
-                    {o.key for o in skeleton.transactions[i].ops if o.kind == OpKind.WRITE}
-                    & {o.key for o in skeleton.transactions[k].ops if o.kind == OpKind.WRITE}
+                    {o.key for o in skeleton.transactions[i].ops if o.kind in _WRITING_KINDS}
+                    & {o.key for o in skeleton.transactions[k].ops if o.kind in _WRITING_KINDS}
                 )
                 if not shared:
                     continue

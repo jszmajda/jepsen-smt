@@ -157,10 +157,90 @@ sk = Skeleton([
 CASES.append(case("empty match-set", "strict-serializable", sk,
                   pred_reads={(0,0):[]}))
 
+# 13. INSERT-phantom: T0 reads pred=eq,v,100 returns []; T1 INSERTs (1,100);
+#     T0 re-reads, returns [(1, 100)] — RC-only.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('eq','v',100)), Op.pr(('eq','v',100))]),
+    Transaction(1, [Op.insert(1, 100)]),
+], n_keys=2)
+CASES.append(case("insert-phantom", "read-committed", sk,
+                  pred_reads={(0,0):[], (0,1):[(1, 100)]}))
+
+# 14. DELETE-phantom: T0 reads pred=all returns 2 keys; T1 DELETEs key 0;
+#     T0 re-reads, returns 1 key — RC-only.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('all',)), Op.pr(('all',))]),
+    Transaction(1, [Op.delete(0)]),
+], n_keys=2)
+CASES.append(case("delete-phantom", "read-committed", sk,
+                  pred_reads={(0,0):[(0, 0), (1, 0)], (0,1):[(1, 0)]}))
+
+# 15. INSERT then RYOW point read in same tx: T0 inserts (3, 42), then
+#     reads key 3 = 42. Should be strict-ser.
+sk = Skeleton([
+    Transaction(0, [Op.insert(3, 42), Op.r(3)]),
+], n_keys=4)
+CASES.append(case("insert-then-RYOW", "strict-serializable", sk,
+                  point_reads={(0, 1): 42}))
+
+# 16. Concurrent INSERTs of same key, both observed reads see initial absence:
+#     T0 sees universe = {} (pre-read), inserts (0, 100); T1 sees {} too,
+#     inserts (0, 200); both commit. Under SI snapshot, both txs read the
+#     pre-insert state, so both think they're inserting fresh — that's
+#     classic write-write conflict that SI must abort. Observation as
+#     given (both committed) violates SI's WW-conflict rule, so RC at best.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('all',)), Op.insert(0, 100)]),
+    Transaction(1, [Op.pr(('all',)), Op.insert(0, 200)]),
+], n_keys=1)
+CASES.append(case("concurrent-INSERT both saw empty", "read-committed", sk,
+                  pred_reads={(0, 0): [], (1, 0): []},
+                  start_ns={0: 0, 1: 1}, commit_ns={0: 3, 1: 2}))
+
+# 17. point-read of an inserted value, cross-tx: T0 inserts (2, 50); T1
+#     point-reads key 2 = 50. Sequential. Tests that SI / strict-SER
+#     writer-enumeration finds INSERT writers (rec-1 fix).
+sk = Skeleton([
+    Transaction(0, [Op.insert(2, 50)]),
+    Transaction(1, [Op.r(2)]),
+], n_keys=3)
+CASES.append(case("insert-then-point-read-cross-tx", "strict-serializable", sk,
+                  point_reads={(1, 0): 50}))
+
+# 18. delete-then-insert chain, cross-tx: T0 deletes key 0; T1 inserts
+#     (0, 99); T2 reads key 0 = 99. Tests writer-enum across DELETE+INSERT.
+sk = Skeleton([
+    Transaction(0, [Op.delete(0)]),
+    Transaction(1, [Op.insert(0, 99)]),
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("delete-then-insert-cross-tx", "strict-serializable", sk,
+                  point_reads={(2, 0): 99}))
+
+# 19. DELETE removes a key from a predicate result-set, cross-tx: T0
+#     writes (0, 100); T1 reads pred=eq,v,100 returns [(0,100)]; T2
+#     deletes key 0; T3 re-reads same predicate returns []. Sequential
+#     real-time order — strict-serializable.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 100)]),
+    Transaction(1, [Op.pr(('eq','v',100))]),
+    Transaction(2, [Op.delete(0)]),
+    Transaction(3, [Op.pr(('eq','v',100))]),
+], n_keys=1)
+CASES.append(case("delete-removes-from-pred-result", "strict-serializable", sk,
+                  pred_reads={(1, 0): [(0, 100)], (3, 0): []},
+                  start_ns={0: 0, 1: 2, 2: 4, 3: 6},
+                  commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+
 
 def normalize(s):
+    """Map full consistency-level names to short labels. Keep `s-ser` and
+    `ser` distinct so the corpus catches regressions in `check_strict_ser`
+    that downgrade strict-ser to plain ser (per RED_TEAM_INSERT_DELETE_FIX
+    finding on `normalize`-as-bucketing)."""
     if s is None: return "(none)"
-    if s in ("strict-serializable", "serializable"): return "ser-band"
+    if s == "strict-serializable": return "s-ser"
+    if s == "serializable": return "ser"
     if s == "snapshot-isolation": return "si"
     if s == "read-committed": return "rc"
     return s

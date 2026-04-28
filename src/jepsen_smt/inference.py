@@ -91,6 +91,30 @@ def _own_preceding_write(sk: Skeleton, tid: int, op_idx: int, key: int):
     return latest
 
 
+def _validate_no_sentinel_leak(obs: Observation) -> tuple[bool, str]:
+    """Reject observations where DELETE_SENTINEL appears as an observed
+    value. A real SUT cannot produce DELETE_SENTINEL: deleted rows
+    return NULL on a point read and do not appear in any predicate's
+    result set. Permitting such observations would let a malformed
+    harness or adversarial input mask delete-driven inconsistencies as
+    consistent verdicts (per RED_TEAM_INSERT_DELETE recommendation 4).
+    """
+    for (tid, op_idx), v in obs.reads.items():
+        if v == DELETE_SENTINEL:
+            return False, (
+                f"observation invalid: read({tid},{op_idx}) returned "
+                f"DELETE_SENTINEL ({DELETE_SENTINEL}); deleted rows "
+                f"return NULL, not the sentinel")
+    for (tid, op_idx), rows in obs.predicate_reads.items():
+        for (k, v) in rows:
+            if v == DELETE_SENTINEL:
+                return False, (
+                    f"observation invalid: predicate_read({tid},{op_idx}) "
+                    f"contains row ({k},{DELETE_SENTINEL}); deleted rows "
+                    f"do not appear in any predicate result set")
+    return True, ""
+
+
 def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
     """Yield (tid, value) for every committed tx writing `key`, excluding
     a specified tid. Considers WRITE, INSERT, and DELETE (DELETE yields
@@ -130,6 +154,9 @@ def _is_initially_populated(sk: Skeleton, key: int) -> bool:
 def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     """RC: every observed read must return either the initial value 0
     or a value some committed tx wrote. No ordering required."""
+    ok, why = _validate_no_sentinel_leak(obs)
+    if not ok:
+        return False, why
     sk = obs.skeleton
     notes: list[str] = []
     for (tid, op_idx), v in obs.reads.items():
@@ -188,6 +215,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
       most-recent committed write of each key as of start_pos[i]);
     - WW-conflict: no two committed txs concurrently writing the same key.
     """
+    ok, why = _validate_no_sentinel_leak(obs)
+    if not ok:
+        return False, why
     sk = obs.skeleton
     N = sk.n_txns
     s = z3.Solver()
@@ -207,14 +237,18 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     # next tx's start_ts and uses the boundary to claim non-visibility.
     s.add(z3.Distinct(*(start + commit)))
 
-    # WW-conflict for committed pairs sharing a write key
+    # WW-conflict for committed pairs sharing a write key. Includes
+    # WRITE, INSERT, and DELETE — two concurrent INSERTs of the same
+    # key, or an INSERT/DELETE pair, also conflict (per
+    # RED_TEAM_INSERT_DELETE recommendation 2).
+    _WRITING_KINDS = (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
     for i in range(N):
         for k in range(i + 1, N):
             if obs.aborted.get(i) or obs.aborted.get(k):
                 continue
             shared = (
-                {o.key for o in sk.transactions[i].ops if o.kind == OpKind.WRITE}
-                & {o.key for o in sk.transactions[k].ops if o.kind == OpKind.WRITE}
+                {o.key for o in sk.transactions[i].ops if o.kind in _WRITING_KINDS}
+                & {o.key for o in sk.transactions[k].ops if o.kind in _WRITING_KINDS}
             )
             if shared:
                 s.add(z3.Not(z3.And(start[i] < commit[k],
@@ -337,20 +371,16 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             s.add(z3.BoolVal(False))
             continue
 
+        # Use the helper that includes INSERT and DELETE writers, per
+        # RED_TEAM_INSERT_DELETE recommendation 1.
+        writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
         if v == 0:
             # No committed writer of key op.key with non-zero value
             # commits before start[tid].
             forbids = []
-            for w_tid in range(N):
-                if w_tid == tid or obs.aborted.get(w_tid):
-                    continue
-                for w_op in sk.transactions[w_tid].ops:
-                    if w_op.kind == OpKind.WRITE and w_op.key == op.key \
-                            and w_op.value not in (None, 0):
-                        # If this writer commits before tid's snapshot,
-                        # tid would have seen its value, not 0.
-                        forbids.append(commit[w_tid] >= start[tid])
-                        break
+            for (w_tid, w_val) in writers_of_key:
+                if w_val not in (None, 0):
+                    forbids.append(commit[w_tid] >= start[tid])
             if forbids:
                 s.add(z3.And(*forbids))
         else:
@@ -358,14 +388,6 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             # and no other writer with a different value of op.key commits
             # between that one and start[tid].
             origin_options = []
-            writers_of_key = []
-            for w_tid in range(N):
-                if w_tid == tid or obs.aborted.get(w_tid):
-                    continue
-                for w_op in sk.transactions[w_tid].ops:
-                    if w_op.kind == OpKind.WRITE and w_op.key == op.key:
-                        writers_of_key.append((w_tid, w_op.value))
-                        break
             matching = [(j, val) for (j, val) in writers_of_key if val == v]
             if not matching:
                 return False, (
@@ -397,6 +419,9 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     """SER: there exists a total order on committed txs such that each
     read of (k, v) by tx i sees the most-recent write of k by some
     earlier tx in the order (or 0 if none)."""
+    ok, why = _validate_no_sentinel_leak(obs)
+    if not ok:
+        return False, why
     sk = obs.skeleton
     N = sk.n_txns
     s = z3.Solver()
@@ -541,6 +566,9 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
     distinguish strict-ser from ser; return whatever ser says with a
     note so callers can interpret correctly.
     """
+    ok, why = _validate_no_sentinel_leak(obs)
+    if not ok:
+        return False, why
     if not obs.start_ns or not obs.commit_ns:
         ok, why = check_ser(obs, timeout_ms=timeout_ms)
         return ok, (why or "no realtime obs; equivalent to serializable")
@@ -567,14 +595,9 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                 continue
             s.add(z3.BoolVal(False))
             continue
-        writers_of_key = []
-        for w_tid in range(N):
-            if w_tid == tid or obs.aborted.get(w_tid):
-                continue
-            for w_op in sk.transactions[w_tid].ops:
-                if w_op.kind == OpKind.WRITE and w_op.key == op.key:
-                    writers_of_key.append((w_tid, w_op.value))
-                    break
+        # Use the helper that includes INSERT and DELETE writers (per
+        # RED_TEAM_INSERT_DELETE recommendation 1).
+        writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
         if v == 0:
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
                        if val not in (None, 0)]

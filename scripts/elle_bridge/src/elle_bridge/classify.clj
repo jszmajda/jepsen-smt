@@ -189,19 +189,31 @@
 (defn build-cp-history
   "Build a closed-predicate history from our JSON history, or return
    :elle-bridge/untranslatable if any tx contains an unsupported
-   predicate. Init op enumerates n-keys keys all initialized to 0,
-   matching the harness's setup."
+   predicate. Init op enumerates initially-populated keys at value 0;
+   keys that any tx INSERTs are emitted as 'unborn' (omitted from the
+   init map), so closed-predicate models the lifecycle correctly. Per
+   RED_TEAM_INSERT_DELETE recommendation 5."
   [history]
   (let [txs (get history "transactions")
-        ;; Determine n_keys from the maximum key referenced in any op.
+        ;; Determine n_keys from the maximum key referenced by ANY op
+        ;; (including insert/delete, not just point reads/writes).
         max-key (apply max -1
                        (concat [-1]
                                (for [tx txs
                                      op (get tx "ops")
-                                     :when (#{"r" "w"} (get op "kind"))]
+                                     :when (#{"r" "w" "insert" "delete"}
+                                             (get op "kind"))]
                                  (get op "key"))))
         n-keys (max 1 (inc max-key))
-        init-value (into {} (for [k (range n-keys)]
+        ;; A key is "unborn" iff some tx INSERTs it. Initially-populated
+        ;; keys appear in init at value 0; unborn keys are omitted, so
+        ;; closed-predicate sees them as not-yet-existing until inserted.
+        inserted-keys (set (for [tx txs
+                                 op (get tx "ops")
+                                 :when (= "insert" (get op "kind"))]
+                             (get op "key")))
+        init-value (into {} (for [k (range n-keys)
+                                  :when (not (contains? inserted-keys k))]
                               [(key->elle k) 0]))
         ;; Build a flat (tid->op_idx string) -> rows lookup for predicate reads
         ;; from the observation. Our JSON has 'observed' on read ops;
