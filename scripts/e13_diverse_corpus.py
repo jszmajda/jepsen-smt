@@ -39,10 +39,11 @@ PREDICATE_VARIANTS = [
 ]
 
 
-def shape_S1(rng, pred):
+def shape_S1(rng, pred, write_kind=None):
     """T0 reads pred twice; T1 changes a key matching the predicate."""
     n_keys = 2
-    write_kind = rng.choice(["insert", "write", "delete"])
+    if write_kind is None:
+        write_kind = rng.choice(["insert", "write", "delete"])
     # Choose a key whose initial-state-vs-after-write actually shifts
     # what the predicate matches.
     if write_kind == "insert":
@@ -161,9 +162,11 @@ def shape_S6(rng, pred):
 
 def shape_S7(rng, pred):
     """Force value-phantom: T1 writes a value matching predicate;
-    T0 reads pred=all (catches value change)."""
+    T0 reads pred twice — under `:all`/`neq,v,0` semantics this exposes
+    the value-vs-membership phantom gap; under stricter predicates,
+    the value-change just becomes a normal phantom."""
     sk = Skeleton([
-        Transaction(0, [Op.pr(('all',)), Op.pr(('all',))]),
+        Transaction(0, [Op.pr(pred), Op.pr(pred)]),
         Transaction(1, [Op.w(0, 100)]),
     ], n_keys=2)
     schedule = [
@@ -212,20 +215,30 @@ def main(seed: int):
         capture_output=True, check=False)
     time.sleep(0.3)
 
+    # Enumerate S1's write_kinds deterministically — avoids RNG-driven
+    # collisions with S7 across seeds (per RED_TEAM_E13_DIVERSE_CORPUS rec 2).
     cases = []
     for shape_name, shape_fn in SHAPES.items():
         for pred in PREDICATE_VARIANTS:
-            sk, schedule, kind = shape_fn(rng, pred)
-            for iso in ("REPEATABLE READ", "READ COMMITTED"):
-                try:
-                    obs = run_postgres_scheduled(sk, schedule, isolation=iso)
-                except Exception as e:  # noqa: BLE001
-                    print(f"  {shape_name} {pred} {iso}: harness error {e}")
-                    continue
-                cases.append({
-                    "shape": shape_name, "predicate": list(pred),
-                    "kind": kind, "iso": iso, "obs": obs,
-                })
+            sub_cases = []
+            if shape_name == "S1":
+                for wk in ("insert", "write", "delete"):
+                    sk, schedule, kind = shape_fn(rng, pred, write_kind=wk)
+                    sub_cases.append((sk, schedule, kind))
+            else:
+                sk, schedule, kind = shape_fn(rng, pred)
+                sub_cases.append((sk, schedule, kind))
+            for sk, schedule, kind in sub_cases:
+                for iso in ("REPEATABLE READ", "READ COMMITTED"):
+                    try:
+                        obs = run_postgres_scheduled(sk, schedule, isolation=iso)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"  {shape_name} {pred} {iso}: harness error {e}")
+                        continue
+                    cases.append({
+                        "shape": shape_name, "predicate": list(pred),
+                        "kind": kind, "iso": iso, "obs": obs,
+                    })
     print(f"  collected {len(cases)} histories; classifying...")
 
     e13_verdicts = [e13_classify(c["obs"]) for c in cases]
@@ -268,8 +281,9 @@ def main(seed: int):
 
     print(f"\n=== E13 vs cp disagreements: {len(disagreements)} ===")
     for d in disagreements:
+        iso_short = "RR" if d["iso"] == "REPEATABLE READ" else "RC"
         print(f"  shape={d['shape']:3s} pred={tuple(d['predicate'])!s:30s} "
-              f"kind={d['kind']:18s} iso={d['iso'][:2]:2s}  "
+              f"kind={d['kind']:18s} iso={iso_short:2s}  "
               f"E13={normalize(d['e13']):6s}  cp={normalize(d['cp']):6s}  "
               f"cp_anomalies={d['cp_anomalies']}")
 

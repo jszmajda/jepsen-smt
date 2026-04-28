@@ -322,6 +322,21 @@ CASES.append(case("S2-shape DELETE pred=all sequential", "strict-serializable", 
                   start_ns={0: 0, 1: 2, 2: 4},
                   commit_ns={0: 1, 1: 3, 2: 5}))
 
+# 27. neq-analogue of case 26: predicate_matches('neq',v,0, -1)=True
+#     because -1 != 0, so the same DELETE-pred-absence fix is needed
+#     for `neq,v,0`. Multi-reader DELETE phantom under neq predicate.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 100)]),
+    Transaction(1, [Op.pr(('neq', 'v', 0))]),
+    Transaction(2, [Op.delete(0)]),
+    Transaction(3, [Op.pr(('neq', 'v', 0))]),
+], n_keys=1)
+CASES.append(case("S2-shape DELETE pred=neq,v,0 sequential",
+                  "strict-serializable", sk,
+                  pred_reads={(1, 0): [(0, 100)], (3, 0): []},
+                  start_ns={0: 0, 1: 2, 2: 4, 3: 6},
+                  commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
