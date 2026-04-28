@@ -162,10 +162,30 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
-        if v is None:
-            continue
         op = sk.transactions[tid].ops[op_idx]
         own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if v is None:
+            # Absent-key read: consistent iff (a) RYOW from a preceding own
+            # DELETE, (b) some committed DELETE of key exists, or (c) key
+            # is unborn (some tx INSERTs it). Per RED_TEAM_INSERT_DELETE_FIX
+            # rec 4 — closes the "lost row" silent-accept gap.
+            if own_v is not None and own_v == DELETE_SENTINEL:
+                continue
+            if own_v is not None and own_v != DELETE_SENTINEL:
+                notes.append(
+                    f"read({op.key})=NULL by tx {tid} op {op_idx}: "
+                    f"own preceding write yields {own_v}, not absent (RYOW)")
+                return False, "; ".join(notes)
+            committed_deleter_exists = any(
+                w_val == DELETE_SENTINEL
+                for (_, w_val) in _writers_of_key(sk, obs, op.key, tid)
+            )
+            if committed_deleter_exists or not _is_initially_populated(sk, op.key):
+                continue
+            notes.append(
+                f"read({op.key})=NULL by tx {tid} op {op_idx}: "
+                f"key is initially populated and no committed tx deletes it")
+            return False, "; ".join(notes)
         if own_v is not None and own_v == v:
             continue
         if v == 0:
@@ -356,11 +376,44 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
-        if v is None:
-            continue
         op = sk.transactions[tid].ops[op_idx]
 
         own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if v is None:
+            # Absent-key read at snapshot start[tid]: consistent iff
+            # (a) RYOW from preceding own DELETE, (b) some committed
+            # DELETE of key commits before start[tid] with no later
+            # INSERT/WRITE between, or (c) key is unborn and no
+            # committed INSERT of it commits before start[tid].
+            # Per RED_TEAM_INSERT_DELETE_FIX rec 4.
+            if own_v is not None and own_v == DELETE_SENTINEL:
+                continue
+            if own_v is not None and own_v != DELETE_SENTINEL:
+                s.add(z3.BoolVal(False))
+                continue
+            writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            options = []
+            if not _is_initially_populated(sk, op.key):
+                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
+                cond = [commit[ins] >= start[tid] for ins in inserters]
+                options.append(z3.And(*cond) if cond else z3.BoolVal(True))
+            for (w_tid, w_val) in writers_of_key:
+                if w_val != DELETE_SENTINEL:
+                    continue
+                cond = [commit[w_tid] < start[tid]]
+                for (m, _val) in writers_of_key:
+                    if m == w_tid:
+                        continue
+                    cond.append(z3.Or(commit[m] <= commit[w_tid],
+                                      commit[m] >= start[tid]))
+                options.append(z3.And(*cond))
+            if not options:
+                return False, (
+                    f"read({op.key})=NULL by tx {tid} op {op_idx}: "
+                    f"key is initially populated and no committed tx "
+                    f"deletes it (SI)")
+            s.add(z3.Or(*options))
+            continue
         if own_v is not None:
             if own_v == v:
                 continue  # tx sees its own write; no further constraint
@@ -434,11 +487,41 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
-        if v is None:
-            continue
         op = sk.transactions[tid].ops[op_idx]
 
         own_v = _own_preceding_write(sk, tid, op_idx, op.key)
+        if v is None:
+            # Absent-key read: most-recent preceding committed writer in
+            # serial order is a DELETE, OR own preceding DELETE (RYOW),
+            # OR key is unborn and no INSERTer precedes. Per
+            # RED_TEAM_INSERT_DELETE_FIX rec 4.
+            if own_v is not None and own_v == DELETE_SENTINEL:
+                continue
+            if own_v is not None and own_v != DELETE_SENTINEL:
+                s.add(z3.BoolVal(False))
+                continue
+            writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            options = []
+            if not _is_initially_populated(sk, op.key):
+                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
+                cond = [pos[ins] >= pos[tid] for ins in inserters]
+                options.append(z3.And(*cond) if cond else z3.BoolVal(True))
+            for (w_tid, w_val) in writers_of_key:
+                if w_val != DELETE_SENTINEL:
+                    continue
+                cond = [pos[w_tid] < pos[tid]]
+                for (m, _val) in writers_of_key:
+                    if m == w_tid:
+                        continue
+                    cond.append(z3.Or(pos[m] <= pos[w_tid], pos[m] >= pos[tid]))
+                options.append(z3.And(*cond))
+            if not options:
+                return False, (
+                    f"read({op.key})=NULL by tx {tid} op {op_idx}: "
+                    f"key is initially populated and no committed tx "
+                    f"deletes it (SER)")
+            s.add(z3.Or(*options))
+            continue
         if own_v is not None:
             if own_v == v:
                 continue
@@ -586,9 +669,38 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
-        if v is None:
-            continue
         op = sk.transactions[tid].ops[op_idx]
+        own_v_pre = _own_preceding_write(sk, tid, op_idx, op.key)
+        if v is None:
+            # Absent-key read: same encoding as check_ser (per
+            # RED_TEAM_INSERT_DELETE_FIX rec 4).
+            if own_v_pre is not None and own_v_pre == DELETE_SENTINEL:
+                continue
+            if own_v_pre is not None and own_v_pre != DELETE_SENTINEL:
+                s.add(z3.BoolVal(False))
+                continue
+            writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            options = []
+            if not _is_initially_populated(sk, op.key):
+                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
+                cond = [pos[ins] >= pos[tid] for ins in inserters]
+                options.append(z3.And(*cond) if cond else z3.BoolVal(True))
+            for (w_tid, w_val) in writers_of_key:
+                if w_val != DELETE_SENTINEL:
+                    continue
+                cond = [pos[w_tid] < pos[tid]]
+                for (m, _val) in writers_of_key:
+                    if m == w_tid:
+                        continue
+                    cond.append(z3.Or(pos[m] <= pos[w_tid], pos[m] >= pos[tid]))
+                options.append(z3.And(*cond))
+            if not options:
+                return False, (
+                    f"read({op.key})=NULL by tx {tid} op {op_idx}: "
+                    f"key is initially populated and no committed tx "
+                    f"deletes it (strict-SER)")
+            s.add(z3.Or(*options))
+            continue
         own_v = _own_preceding_write(sk, tid, op_idx, op.key)
         if own_v is not None:
             if own_v == v:

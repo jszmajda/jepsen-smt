@@ -232,6 +232,81 @@ CASES.append(case("delete-removes-from-pred-result", "strict-serializable", sk,
                   start_ns={0: 0, 1: 2, 2: 4, 3: 6},
                   commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
 
+# 20. lost-row anomaly: T0 writes (0, 100), commits; T1 starts after T0
+#     commits, reads key 0 = NULL. Initially-populated key with no DELETE
+#     anywhere — must be rejected as "no consistent model" (per
+#     RED_TEAM_INSERT_DELETE_FIX rec 4 fix).
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 100)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("lost-row anomaly (NULL read after committed write)",
+                  "(none)", sk,
+                  point_reads={(1, 0): None},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 21. legit-absent: T0 DELETEs key 0, commits; T1 reads NULL — strict-ser.
+sk = Skeleton([
+    Transaction(0, [Op.delete(0)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("DELETE-then-NULL-read-cross-tx", "strict-serializable", sk,
+                  point_reads={(1, 0): None},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 22. unborn-key read: T0 reads key 5 = NULL; T1 INSERTs (5, 99).
+#     Strict-ser — T0 < T1 in any valid order.
+sk = Skeleton([
+    Transaction(0, [Op.r(5)]),
+    Transaction(1, [Op.insert(5, 99)]),
+], n_keys=6)
+CASES.append(case("unborn-key NULL read", "strict-serializable", sk,
+                  point_reads={(0, 0): None},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 23. INSERT-DELETE-INSERT-NULL with real-time forced last: T0 inserts
+#     (0,1); T1 deletes (0); T2 inserts (0,5); T3 reads NULL. With real-
+#     time T0<T1<T2<T3, strict-SER must reject (T2's INSERT visible to
+#     T3); SER accepts via reorder T0,T1,T3,T2.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.delete(0)]),
+    Transaction(2, [Op.insert(0, 5)]),
+    Transaction(3, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("INSERT-DELETE-INSERT-NULL (real-time forces last)",
+                  "serializable", sk,
+                  point_reads={(3, 0): None},
+                  start_ns={0: 0, 1: 2, 2: 4, 3: 6},
+                  commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+
+# 24. WRITE-DELETE-WRITE-NULL real-time forced: T0 writes (0,10); T1
+#     deletes; T2 writes (0,20); T3 reads NULL. Strict-SER rejects, SER
+#     accepts via reorder.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 10)]),
+    Transaction(1, [Op.delete(0)]),
+    Transaction(2, [Op.w(0, 20)]),
+    Transaction(3, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("WRITE-DELETE-WRITE-NULL (real-time forces last)",
+                  "serializable", sk,
+                  point_reads={(3, 0): None},
+                  start_ns={0: 0, 1: 2, 2: 4, 3: 6},
+                  commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+
+# 25. predicate-read missing-row with real-time evidence: T0 writes
+#     (0,100); T1 pred-reads eq,v,100 returns []. Real-time T0<T1.
+#     Strict-SER must reject; SER accepts via reorder T1<T0.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 100)]),
+    Transaction(1, [Op.pr(('eq','v',100))]),
+], n_keys=1)
+CASES.append(case("pred-read missing-row (real-time T0<T1)",
+                  "serializable", sk,
+                  pred_reads={(1, 0): []},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
