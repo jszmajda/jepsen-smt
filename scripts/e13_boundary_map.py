@@ -307,6 +307,21 @@ CASES.append(case("pred-read missing-row (real-time T0<T1)",
                   pred_reads={(1, 0): []},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
 
+# 26. multi-reader DELETE phantom under :all: T0 reads pred=all = full;
+#     T1 deletes; T2 reads pred=all = post-delete. Sequential commits.
+#     Strict-ser. Locks in the predicate-read DELETE-precedes-reader fix
+#     (the encoder used to incorrectly require non_matching_options for
+#     DELETE writers since predicate_matches(:all, k, -1) is True).
+sk = Skeleton([
+    Transaction(0, [Op.pr(('all',))]),
+    Transaction(1, [Op.delete(0)]),
+    Transaction(2, [Op.pr(('all',))]),
+], n_keys=2)
+CASES.append(case("S2-shape DELETE pred=all sequential", "strict-serializable", sk,
+                  pred_reads={(0, 0): [(0, 0), (1, 0)], (2, 0): [(1, 0)]},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

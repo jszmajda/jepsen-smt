@@ -354,7 +354,10 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 for (w_tid, w_val) in writers:
                     if w_val is None or w_val == 0:
                         continue
-                    if predicate_matches(op.predicate, k, w_val):
+                    # DELETE always explains absence regardless of predicate;
+                    # other writers explain only if their value doesn't match.
+                    is_delete = (w_val == DELETE_SENTINEL)
+                    if not is_delete and predicate_matches(op.predicate, k, w_val):
                         continue
                     cond = [commit[w_tid] < start[tid]]
                     for (m, _) in writers:
@@ -613,7 +616,8 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 for (w, val) in writers:
                     if val is None or val == 0:
                         continue
-                    if predicate_matches(op.predicate, k, val):
+                    is_delete = (val == DELETE_SENTINEL)
+                    if not is_delete and predicate_matches(op.predicate, k, val):
                         continue
                     cond = [pos[w] < pos[tid]]
                     for (m, _) in writers:
@@ -790,7 +794,8 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                 for (w, val) in writers:
                     if val is None or val == 0:
                         continue
-                    if predicate_matches(op.predicate, k, val):
+                    is_delete = (val == DELETE_SENTINEL)
+                    if not is_delete and predicate_matches(op.predicate, k, val):
                         continue
                     cond = [pos[w] < pos[tid]]
                     for (m, _) in writers:
