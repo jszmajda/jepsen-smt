@@ -4,13 +4,12 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-This is a weekend-scale "proof of concept." The question: given a record of transactions a database actually ran, can a logic-puzzle solver (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) do a better job than the field-standard tool at inferring which correctness guarantees were delivered? The field-standard tool is *Elle*, shipped with *Jepsen* (the well-known random-workload database bug-finder). The team's competing verdict-passer is *E13*. Today the team built a *boundary corpus*: twelve hand-picked workloads with textbook-correct verdicts, mapping where E13 and Elle's two checkers (default cycle-hunter and predicate-aware) agree and diverge. E13: twelve for twelve. Elle's default: seven, mostly by defaulting permissively when blind to predicates. The predicate-aware checker handled eight (four outside its language) and got seven right. The lone disagreement is principled: under a match-everything predicate, when a row's value changes mid-transaction, E13 flags a phantom and the predicate-aware checker passes — they define "phantom" differently (any value change versus row presence). The textbook formalism the central question rests on aligns with E13. Side finding: E13 ran roughly 280 times faster per case once startup is amortized.
+This is a weekend-scale proof of concept asking whether a *logic puzzle solver* (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) can do a better job than the field-standard tool, *Elle* (shipped with *Jepsen*, the well-known random-workload bug-finder), at deciding which correctness guarantees a database actually delivered. Our competing verdict-passer is called *E13*. This week E13 grew three new capabilities: row creation and destruction (INSERT and DELETE) as first-class operations; a driver that runs carefully-ordered transactions against a real PostgreSQL database; and a 30-case generated *phantom* corpus (see Glossary). Two red-team reviews then weakened the headline — one found a flaw in the new driver, the other overturned the claim that INSERT was correctly handled — and today we shipped fixes plus a wider 19-case verifying corpus where E13 is correct on every case and Elle's predicate-aware checker agrees on every case it supports except one previously documented disagreement.
 
 ## What's coming next
-- Add insert and delete operations so the harness covers Elle's predicate checker's full language, unlocking classic insert-driven phantom tests.
-- Build a phantom-driving harness producing real concurrent phantom reads against a live database, to check E13's verdicts against ground truth.
-- Generate bigger corpora and measure correctness and runtime as workloads scale.
-- Continue red-team passes on remaining experiments.
+- The user picks one of: defensive fix on the schedule-driven driver to reject malformed schedules; a larger generated corpus; or a performance-crossover study comparing E13's encoding against Elle's graph algorithms as workloads scale.
+- Address the pre-existing "lost row" pseudo-anomaly gap (the verdict-passers silently treat a transaction reading nothing where it should have seen something as fine).
+- Continue the red-team discipline on whatever is chosen next.
 
 ## Experiments
 
@@ -105,22 +104,20 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, boundary-mapped, twelve-for-twelve)
-The experiment the whole project was originally about. From a
-conversation with Kyle Kingsbury (Aphyr, creator of Jepsen and
-Elle): can a constraint-solving approach push isolation inference
-past the standard tool's graph-cycle algorithms? This round
-mapped the boundary with twelve hand-picked workloads spanning
-the corner cases. Scoreboard: our engine twelve for twelve;
-Elle's default seven (defaulting permissively when blind to
-predicates); the predicate-aware checker handled eight, got seven
-right. The lone disagreement is principled: under a
-match-everything predicate, when a row's value changes
-mid-transaction, our engine flags it (textbook formalism — any
-difference in returned rows counts) and the other passes
-(membership-only). Side finding: roughly 280 times faster per
-case once startup is amortized. A consolidated research write-up
-now lives with the project.
+### E13 — Set-theoretic inference oracle (active, nineteen-case verifying corpus, INSERT/DELETE in)
+The experiment the whole project was originally about. Can a
+constraint-solving approach push isolation inference past the
+standard tool's graph-cycle algorithms? E13 now handles row
+creation and destruction (INSERT and DELETE) as first-class
+operations, in addition to writes-to-existing-keys and reads.
+A new harness drives PostgreSQL with carefully-ordered
+transactions, confirming the textbook phantom prediction holds
+on real Postgres. The boundary corpus has grown from twelve
+to nineteen, all classified textbook-correct by E13; the
+predicate-aware checker agrees on every supported case except
+the one previously documented (value-vs-membership phantom on
+match-everything). Twelve red-team reviews completed, every
+one materially changing the picture.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -157,6 +154,15 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-27 — INSERT/DELETE land, two red-teams move the picture, the corpus grows to nineteen
+Three new capabilities went into our verdict-passer this week. First, row creation and destruction (INSERT and DELETE) now flow through the engine end-to-end, matching the full vocabulary of the field-standard predicate-aware checker. Second, a schedule-driven driver runs carefully-ordered transactions against a live PostgreSQL — used to confirm that strict mode prevents the textbook phantom and loose mode allows it, exactly as predicted. Third, a 30-case generated phantom corpus runs through both isolation modes; building it shook out two real bugs in the harness.
+
+Then the discipline did its work. A red-team review of the new driver found that a malformed schedule (one stray operation after a transaction's commit event) silently overwrites observations and can manufacture fake bugs. The empirical phantom-vs-no-phantom split held, but the harness should reject malformed schedules — flagged, not yet fixed. A second review *overturned* the claim that INSERT was handled correctly: a piece of writer-search code, inlined in two places, knew about ordinary writes but not INSERTs, so a workload where one transaction inserts a row and another reads it was being silently downgraded to a weaker correctness verdict than the database actually delivered. Four related issues came along too: a similar gap on concurrent-INSERT conflict detection, two paths where an internal deletion sentinel could leak into observations and mask real anomalies, and a bridge-side bug pre-populating to-be-INSERTed keys as already existing — a genuine source of disagreement with the predicate-aware checker we'd been blaming on definitional differences.
+
+Today we applied all five recommendations, added seven new boundary cases that explicitly exercise INSERT and DELETE, and red-teamed the patch. The corpus is now nineteen cases, all classified textbook-correct by our engine. The predicate-aware checker now agrees on every supported case except the previously-documented match-everything phantom. The new red-team supported all five fixes as load-bearing, with one weakening: the corpus's display code was bucketing strict-serializable and merely-serializable into one label, so a regression inside the strict-serializable check would have slipped past — patched in the same commit.
+
+Twelve red-team reviews now in the books; every one materially changed the picture. Two open follow-ups: the malformed-schedule defense in the driver, and a pre-existing "lost row" pseudo-anomaly gap (the verdict-passers silently accept transactions that read nothing where they should have seen something).
 
 ### 2026-04-26 — Boundary mapped: twelve for twelve, one principled disagreement
 Instead of more workloads off the same template, we built a *boundary corpus*: twelve hand-picked scenarios with textbook-correct verdicts, mapping where the three referees agree and pull apart. Coverage spans row-leaves phantoms, value-change phantoms, predicates outside the field-standard tool's restricted dialect, self-read writes, and match-everything predicates.
@@ -344,3 +350,6 @@ Jess's research thesis was expanded into twelve small experiments, each attackin
 - **Predicate read** — a database question that asks "give me all rows matching this condition" rather than "give me the row at this exact key." The textbook theory the central experiment is built on is specifically about these questions.
 - **Phantom read** — a textbook bug where one transaction asks the same predicate question twice and gets two different sets of rows back, because someone else inserted or removed a matching row in between.
 - **Closed-world assumption** — a simplifying premise where the universe of possible values is small, fixed, and fully known in advance. Some predicate-checking algorithms only work under this premise; ours doesn't need it.
+- **INSERT and DELETE** — operations that create a brand-new row or destroy an existing one, as opposed to changing the value of a row that already exists. Phantoms are most natural to describe in terms of INSERT.
+- **Schedule-driven driver** — a piece of test harness that runs a specific, ordered list of database events ("transaction zero starts; transaction one starts; transaction zero reads; transaction one inserts; ...") rather than letting transactions interleave freely. Used to reproduce textbook scenarios on demand.
+- **Strict-serializable / serializable** — the two strongest correctness models. Serializable means the result is consistent with *some* one-at-a-time ordering of the transactions; strict-serializable additionally requires that ordering to respect real-time order (a transaction that finished before another started must come first in the ordering).
