@@ -65,16 +65,21 @@ def _op_write_value(op, k: int):
 
 
 def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
-    """Yield committed tx ids that have a write of (k, v) somewhere in
-    their op list. Excludes aborted txs. INSERT counts; DELETE counts
-    only with v=DELETE_SENTINEL."""
+    """Yield committed tx ids whose LAST write of `k` produced value `v`.
+    Intermediate writes within a tx are invisible to other txs after
+    commit (MVCC last-write-wins), so only the final write counts when
+    matching against an observed value. INSERT counts; DELETE counts
+    only with v=DELETE_SENTINEL. Per RED_TEAM_E13_ROUND3 finding 1."""
     for tid, txn in enumerate(sk.transactions):
         if obs.aborted.get(tid, False):
             continue
+        last_write = None
         for op in txn.ops:
-            if _op_writes_key(op, k, v):
-                yield tid
-                break
+            wv = _op_write_value(op, k)
+            if wv is not None:
+                last_write = wv
+        if last_write is not None and last_write == v:
+            yield tid
 
 
 def _own_preceding_write(sk: Skeleton, tid: int, op_idx: int, key: int):
@@ -117,16 +122,20 @@ def _validate_no_sentinel_leak(obs: Observation) -> tuple[bool, str]:
 
 def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
     """Yield (tid, value) for every committed tx writing `key`, excluding
-    a specified tid. Considers WRITE, INSERT, and DELETE (DELETE yields
-    DELETE_SENTINEL)."""
+    a specified tid. For a tx with multiple writes to the same key, only
+    the LAST written value is yielded (MVCC last-write-wins).
+    Considers WRITE, INSERT, and DELETE (DELETE yields DELETE_SENTINEL).
+    Per RED_TEAM_E13_ROUND3 finding 1."""
     for tid, txn in enumerate(sk.transactions):
         if tid == exclude_tid or obs.aborted.get(tid, False):
             continue
+        latest = None
         for op in txn.ops:
             v = _op_write_value(op, key)
             if v is not None:
-                yield (tid, v)
-                break
+                latest = v
+        if latest is not None:
+            yield (tid, latest)
 
 
 def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):

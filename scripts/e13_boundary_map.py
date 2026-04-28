@@ -337,6 +337,31 @@ CASES.append(case("S2-shape DELETE pred=neq,v,0 sequential",
                   start_ns={0: 0, 1: 2, 2: 4, 3: 6},
                   commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
 
+# 28. multi-writes-of-same-key: T0 writes (0,100) then (0,200); T0
+#     commits; T1 reads key 0 = 200. Per MVCC last-write-wins, only
+#     the FINAL write 200 is visible after commit. Strict-serializable.
+#     Per RED_TEAM_E13_ROUND3 finding 1.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 100), Op.w(0, 200)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("multi-write last-wins (T1 reads final value)",
+                  "strict-serializable", sk,
+                  point_reads={(1, 0): 200},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 29. multi-writes intermediate-value-impossible: T0 writes (0,100) then
+#     (0,200); T0 commits; T1 reads key 0 = 100 (the INTERMEDIATE,
+#     invisible-after-commit value). Should be impossible at any level.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 100), Op.w(0, 200)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("multi-write intermediate-value impossible",
+                  "(none)", sk,
+                  point_reads={(1, 0): 100},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
