@@ -300,6 +300,15 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         for k in range(sk.n_keys):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
+                # Own preceding DELETE: row is absent at this read regardless
+                # of what value the sentinel notionally "matches" against
+                # the predicate. Per RED_TEAM_E13_ROUND4 finding 1.
+                if own_v == DELETE_SENTINEL:
+                    if k in observed_by_key:
+                        # Reader sees a row it deleted itself — RYOW violation.
+                        s.add(z3.BoolVal(False))
+                    # else: absent as expected, no constraint
+                    continue
                 if k in observed_by_key:
                     if (observed_by_key[k] != own_v
                             or not predicate_matches(op.predicate, k, own_v)):
@@ -576,6 +585,12 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         for k in range(sk.n_keys):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
+                # Own preceding DELETE: absent regardless of predicate.
+                # Per RED_TEAM_E13_ROUND4 finding 1.
+                if own_v == DELETE_SENTINEL:
+                    if k in observed_by_key:
+                        s.add(z3.BoolVal(False))
+                    continue
                 if k in observed_by_key:
                     if (observed_by_key[k] != own_v
                             or not predicate_matches(op.predicate, k, own_v)):
@@ -756,6 +771,12 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         for k in range(sk.n_keys):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
+                # Own preceding DELETE: absent regardless of predicate.
+                # Per RED_TEAM_E13_ROUND4 finding 1.
+                if own_v == DELETE_SENTINEL:
+                    if k in observed_by_key:
+                        s.add(z3.BoolVal(False))
+                    continue
                 if k in observed_by_key:
                     if (observed_by_key[k] != own_v
                             or not predicate_matches(op.predicate, k, own_v)):

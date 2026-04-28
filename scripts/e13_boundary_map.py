@@ -362,6 +362,26 @@ CASES.append(case("multi-write intermediate-value impossible",
                   point_reads={(1, 0): 100},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
 
+# 30. own-DELETE then pred-read with negative-literal predicate: T0
+#     deletes key 0, then pred-reads with `lt,v,0`. Per RED_TEAM_E13_ROUND4
+#     finding 1, this exposed the DELETE_SENTINEL (-1) leak through
+#     predicate_matches — pre-fix E13 returned `rc`. Strict-ser.
+sk = Skeleton([
+    Transaction(0, [Op.delete(0), Op.pr(('lt', 'v', 0))]),
+], n_keys=1)
+CASES.append(case("own-DELETE then pred-read (sentinel-leak guard)",
+                  "strict-serializable", sk,
+                  pred_reads={(0, 1): []}))
+
+# 31. own-DELETE then pred-read with `all`: also exercises the sentinel-
+#     leak path because :all matches DELETE_SENTINEL=-1 trivially.
+sk = Skeleton([
+    Transaction(0, [Op.delete(0), Op.pr(('all',))]),
+], n_keys=1)
+CASES.append(case("own-DELETE then pred-read=all (sentinel-leak guard)",
+                  "strict-serializable", sk,
+                  pred_reads={(0, 1): []}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
