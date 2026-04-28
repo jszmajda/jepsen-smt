@@ -127,13 +127,16 @@
 (defn translate-predicate
   "Map our predicate format to closed-predicate's language.
    Supported translations:
-     ['all']                -> :true
-     ['eq', 'v', N]         -> [:= N]
-     ['eq', 'k', N]         -> :elle-bridge/untranslatable
-                               (closed-predicate predicates apply to value)
-     others                 -> :elle-bridge/untranslatable
-   In particular, 'neq', 'gt', 'lt', 'range', 'in_set' are not
-   directly expressible."
+     ['all']                                    -> :true
+     ['eq', 'v', N]                             -> [:= N]
+     ['range', 'v', N, N]   (zero-width range)  -> [:= N]
+     ['in_set', 'v', [N]]   (singleton set)     -> [:= N]
+     ['eq', 'k', N]                             -> :elle-bridge/untranslatable
+                                                   (closed-predicate predicates
+                                                    apply to value, not key)
+   Per RED_TEAM_E13_ROUND5 finding 2, the canonicalization expands
+   cp-supported coverage to include zero-width range and singleton in_set
+   forms which are semantically equivalent to [:= N]."
   [pred-json]
   (cond
     (nil? pred-json)
@@ -144,6 +147,21 @@
          (= (nth pred-json 1) "v")
          (integer? (nth pred-json 2)))
     [:= (nth pred-json 2)]
+    ;; Zero-width range -> equality
+    (and (= (first pred-json) "range")
+         (= (nth pred-json 1) "v")
+         (= (count pred-json) 4)
+         (integer? (nth pred-json 2))
+         (integer? (nth pred-json 3))
+         (= (nth pred-json 2) (nth pred-json 3)))
+    [:= (nth pred-json 2)]
+    ;; Singleton in_set -> equality
+    (and (= (first pred-json) "in_set")
+         (= (nth pred-json 1) "v")
+         (sequential? (nth pred-json 2))
+         (= 1 (count (nth pred-json 2)))
+         (integer? (first (nth pred-json 2))))
+    [:= (first (nth pred-json 2))]
     :else
     :elle-bridge/untranslatable))
 

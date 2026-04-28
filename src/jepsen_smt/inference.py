@@ -83,17 +83,37 @@ def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
 
 
 def _own_preceding_write(sk: Skeleton, tid: int, op_idx: int, key: int):
-    """Return the latest preceding own-write of `key` by tx `tid` (in
-    program order, ops with index < op_idx), or None. Considers WRITE,
-    INSERT, and DELETE; for DELETE returns DELETE_SENTINEL."""
-    latest = None
+    """Return the latest *effective* preceding own-write of `key` by tx
+    `tid` (in program order, ops with index < op_idx), or None if no own
+    op affected the row's state.
+
+    Models PG-style row-state semantics:
+      - WRITE = UPDATE: applies only when the row is present; no-op when
+        the row is absent (does NOT bring it back).
+      - INSERT: makes the row present at the inserted value.
+      - DELETE: makes the row absent (returns DELETE_SENTINEL).
+
+    This matters for `delete(k), w(k, v')` chains: the WRITE is a no-op
+    on the absent row, so a subsequent r(k)=NULL is correct, not a RYOW
+    violation. Per RED_TEAM_E13_ROUND5 finding 1.
+    """
+    initial_present = _is_initially_populated(sk, key)
+    present = initial_present
+    last_change = None  # None = no own op has changed state yet
     for j, op in enumerate(sk.transactions[tid].ops):
         if j >= op_idx:
             break
-        v = _op_write_value(op, key)
-        if v is not None:
-            latest = v
-    return latest
+        if op.kind == OpKind.WRITE and op.key == key:
+            if present:
+                last_change = op.value
+            # else: UPDATE on absent row is a no-op
+        elif op.kind == OpKind.INSERT and op.key == key:
+            present = True
+            last_change = op.value
+        elif op.kind == OpKind.DELETE and op.key == key:
+            present = False
+            last_change = DELETE_SENTINEL
+    return last_change
 
 
 def _validate_no_sentinel_leak(obs: Observation) -> tuple[bool, str]:

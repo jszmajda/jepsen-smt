@@ -382,6 +382,27 @@ CASES.append(case("own-DELETE then pred-read=all (sentinel-leak guard)",
                   "strict-serializable", sk,
                   pred_reads={(0, 1): []}))
 
+# 32. WRITE-after-own-DELETE no-op (PG UPDATE semantics): T0 deletes
+#     key 0, then writes (0, 100) — UPDATE-on-absent-row is a no-op,
+#     so the WRITE doesn't bring the row back. T0 then reads key 0 =
+#     NULL (consistent with PG-UPDATE). Per RED_TEAM_E13_ROUND5 f1.
+sk = Skeleton([
+    Transaction(0, [Op.delete(0), Op.w(0, 100), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("WRITE-after-DELETE-then-NULL-read (PG UPDATE no-op)",
+                  "strict-serializable", sk,
+                  point_reads={(0, 2): None}))
+
+# 33. INSERT-DELETE-WRITE chain in same tx: T0 inserts (0, 50),
+#     deletes, then writes (0, 99). The WRITE is a no-op on the
+#     deleted row. T0 reads key 0 = NULL afterward. Strict-ser.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 50), Op.delete(0), Op.w(0, 99), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("INSERT-DELETE-WRITE-NULL chain (PG UPDATE no-op)",
+                  "strict-serializable", sk,
+                  point_reads={(0, 3): None}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
