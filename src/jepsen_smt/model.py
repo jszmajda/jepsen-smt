@@ -117,6 +117,12 @@ def predicate_to_sql(pred: Predicate) -> str:
         return (f"{col} BETWEEN {_validate_int(pred[2], 'range.lo')} "
                 f"AND {_validate_int(pred[3], 'range.hi')}")
     if op == "in_set":
+        if not pred[2]:
+            # Empty IN-set matches nothing; emit a constant-false predicate
+            # rather than the SQL-illegal "v IN ()". Aligns with
+            # predicate_matches which returns False for any row.
+            # Per RED_TEAM_E13_ROUND2 finding 3.
+            return "1 = 0"
         items = ", ".join(str(_validate_int(x, "in_set.element"))
                           for x in pred[2])
         return f"{col} IN ({items})"
