@@ -244,6 +244,18 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         if own_v is not None and own_v == v:
             continue
         if v == 0:
+            # v=0 is a legitimate initial value only for initially-populated
+            # keys. For insertable keys (some tx INSERTs the key), v=0 must
+            # be sourced from a committed inserter writing 0. Per
+            # RED_TEAM_E13_ROUND8 finding 1.
+            if _is_initially_populated(sk, op.key):
+                continue
+            writers = list(_writers_of_key_value(sk, obs, op.key, 0))
+            if not writers:
+                notes.append(
+                    f"read({op.key})=0 by tx {tid} op {op_idx}: "
+                    f"key is insertable and no committed inserter writes 0")
+                return False, "; ".join(notes)
             continue
         writers = list(_writers_of_key_value(sk, obs, op.key, v))
         if not writers:
@@ -269,6 +281,18 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     f"in result set but doesn't match predicate {op.predicate}")
                 return False, "; ".join(notes)
             if v == 0:
+                # v=0 in pred result is legitimate only for initially-
+                # populated keys, or insertable keys where some committed
+                # inserter wrote 0. Per RED_TEAM_E13_ROUND8 finding 1.
+                if _is_initially_populated(sk, k):
+                    continue
+                writers = list(_writers_of_key_value(sk, obs, k, 0))
+                if not writers:
+                    notes.append(
+                        f"predicate_read tx {tid} op {op_idx}: row ({k},0) "
+                        f"in result but key is insertable and no committed "
+                        f"inserter writes 0")
+                    return False, "; ".join(notes)
                 continue
             # Some committed tx must have written (k, v).
             writers = list(_writers_of_key_value(sk, obs, k, v))
@@ -375,8 +399,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                         f"({k},{v_obs}) in result set but doesn't match "
                         f"predicate {op.predicate} (SI)")
                 # Visible value of k at snapshot must be v_obs.
-                if v_obs == 0:
-                    # No committed writer of k commits before tid's snapshot.
+                if v_obs == 0 and _is_initially_populated(sk, k):
+                    # Initial 0: no committed writer of k commits before
+                    # tid's snapshot.
                     forbids = []
                     for (w_tid, w_val) in writers:
                         if w_val not in (None, 0):
@@ -385,7 +410,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                         s.add(z3.And(*forbids))
                 else:
                     # Some writer with value v_obs commits before snapshot,
-                    # no other writer of k between.
+                    # no other writer of k between. For v_obs=0 on an
+                    # insertable key, the writer must be an inserter of 0
+                    # (per RED_TEAM_E13_ROUND8 finding 1).
                     matching = [(j, val) for (j, val) in writers if val == v_obs]
                     if not matching:
                         return False, (
@@ -502,9 +529,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         # Use the helper that includes INSERT and DELETE writers, per
         # RED_TEAM_INSERT_DELETE recommendation 1.
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
-        if v == 0:
-            # No committed writer of key op.key with non-zero value
-            # commits before start[tid].
+        if v == 0 and _is_initially_populated(sk, op.key):
+            # Initial 0 on a populated key: no committed writer with
+            # non-zero value commits before start[tid].
             forbids = []
             for (w_tid, w_val) in writers_of_key:
                 if w_val not in (None, 0):
@@ -514,7 +541,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         else:
             # Some committed writer with value v commits before start[tid],
             # and no other writer with a different value of op.key commits
-            # between that one and start[tid].
+            # between that one and start[tid]. For v=0 on an insertable
+            # key, the writer must be an inserter of 0 (per
+            # RED_TEAM_E13_ROUND8 finding 1).
             origin_options = []
             matching = [(j, val) for (j, val) in writers_of_key if val == v]
             if not matching:
@@ -605,12 +634,14 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
 
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
 
-        if v == 0:
+        if v == 0 and _is_initially_populated(sk, op.key):
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
                        if val not in (None, 0)]
             if forbids:
                 s.add(z3.And(*forbids))
         else:
+            # For v=0 on insertable key, the writer must be an inserter of
+            # 0 (per RED_TEAM_E13_ROUND8 finding 1).
             matching = [j for (j, val) in writers_of_key if val == v]
             if not matching:
                 return False, (
@@ -661,12 +692,14 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                         f"predicate_read tx {tid} op {op_idx}: row "
                         f"({k},{v_obs}) in result set but doesn't match "
                         f"predicate {op.predicate} (SER)")
-                if v_obs == 0:
+                if v_obs == 0 and _is_initially_populated(sk, k):
                     forbids = [pos[w] >= pos[tid] for (w, val) in writers
                                if val not in (None, 0)]
                     if forbids:
                         s.add(z3.And(*forbids))
                 else:
+                    # v=0 on insertable key: writer must be an inserter
+                    # of 0 (per RED_TEAM_E13_ROUND8 finding 1).
                     matching = [(w, val) for (w, val) in writers if val == v_obs]
                     if not matching:
                         return False, (
@@ -797,12 +830,14 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         # Use the helper that includes INSERT and DELETE writers (per
         # RED_TEAM_INSERT_DELETE recommendation 1).
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
-        if v == 0:
+        if v == 0 and _is_initially_populated(sk, op.key):
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
                        if val not in (None, 0)]
             if forbids:
                 s.add(z3.And(*forbids))
         else:
+            # v=0 on insertable key: writer must be an inserter of 0
+            # (per RED_TEAM_E13_ROUND8 finding 1).
             matching = [j for (j, val) in writers_of_key if val == v]
             if not matching:
                 return False, (
@@ -852,12 +887,14 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                         f"predicate_read tx {tid} op {op_idx}: row "
                         f"({k},{v_obs}) in result set but doesn't match "
                         f"predicate {op.predicate} (strict-SER)")
-                if v_obs == 0:
+                if v_obs == 0 and _is_initially_populated(sk, k):
                     forbids = [pos[w] >= pos[tid] for (w, val) in writers
                                if val not in (None, 0)]
                     if forbids:
                         s.add(z3.And(*forbids))
                 else:
+                    # v=0 on insertable key: writer must be an inserter
+                    # of 0 (per RED_TEAM_E13_ROUND8 finding 1).
                     matching = [(w, val) for (w, val) in writers if val == v_obs]
                     if not matching:
                         return False, (

@@ -473,6 +473,39 @@ CASES.append(case("malformed pred result with cross-tx writer",
                   pred_reads={(0, 0): [(0, 50)]},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
 
+# 40. v=0 read on insertable key with no committed v=0 inserter:
+#     impossible (round-8 finding 1). T0 reads key 0 = 0; T1 inserts
+#     (0, 7). The read of v=0 should be rejected — key isn't initially
+#     populated, and no committed inserter writes 0.
+sk = Skeleton([
+    Transaction(0, [Op.r(0)]),
+    Transaction(1, [Op.insert(0, 7)]),
+], n_keys=1)
+CASES.append(case("v=0 read on insertable key (no v=0 inserter)",
+                  "(none)", sk,
+                  point_reads={(0, 0): 0}))
+
+# 41. legitimate v=0 read on insertable key with v=0 inserter: T1
+#     inserts (0, 0) and commits before T0; T0 reads 0. Strict-ser.
+sk = Skeleton([
+    Transaction(0, [Op.r(0)]),
+    Transaction(1, [Op.insert(0, 0)]),
+], n_keys=1)
+CASES.append(case("v=0 read on insertable key (v=0 inserter)",
+                  "strict-serializable", sk,
+                  point_reads={(0, 0): 0},
+                  start_ns={0: 2, 1: 0}, commit_ns={0: 3, 1: 1}))
+
+# 42. predicate-read variant of round-8 bug: pred-read returns (0, 0)
+#     on insertable key whose only inserter writes 7. Impossible.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('all',))]),
+    Transaction(1, [Op.insert(0, 7)]),
+], n_keys=1)
+CASES.append(case("pred-read v=0 on insertable key (no v=0 inserter)",
+                  "(none)", sk,
+                  pred_reads={(0, 0): [(0, 0)]}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
