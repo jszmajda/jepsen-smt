@@ -450,6 +450,29 @@ CASES.append(case("cross-tx W-D-W reading 99 impossible",
                   point_reads={(1, 0): 99},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
 
+# 38. malformed predicate result-set: pred-read returns a row whose
+#     value doesn't match the predicate. Per RED_TEAM_E13_ROUND7
+#     finding 1 — pre-fix only RC rejected; SI/SER/strict-SER admitted
+#     the malformed row.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('eq', 'v', 100))]),
+], n_keys=2)
+CASES.append(case("malformed pred result (row doesn't match pred)",
+                  "(none)", sk,
+                  pred_reads={(0, 0): [(0, 0)]}))
+
+# 39. malformed pred result with cross-tx writer: T0 reads pred=eq,v,100;
+#     T1 writes (0, 50). T0's pred-read returns [(0, 50)]. The row 50
+#     doesn't match v=100; impossible result regardless of ordering.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('eq', 'v', 100))]),
+    Transaction(1, [Op.w(0, 50)]),
+], n_keys=2)
+CASES.append(case("malformed pred result with cross-tx writer",
+                  "(none)", sk,
+                  pred_reads={(0, 0): [(0, 50)]},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

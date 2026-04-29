@@ -366,6 +366,14 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             writers = list(_writers_of_key(sk, obs, k, tid))
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
+                # First: the observed (k, v_obs) must actually satisfy the
+                # predicate. Otherwise the result-set is malformed at every
+                # level. Per RED_TEAM_E13_ROUND7 finding 1.
+                if not predicate_matches(op.predicate, k, v_obs):
+                    return False, (
+                        f"predicate_read in tx {tid} op {op_idx}: row "
+                        f"({k},{v_obs}) in result set but doesn't match "
+                        f"predicate {op.predicate} (SI)")
                 # Visible value of k at snapshot must be v_obs.
                 if v_obs == 0:
                     # No committed writer of k commits before tid's snapshot.
@@ -648,6 +656,11 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             writers = list(_writers_of_key(sk, obs, k, tid))
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
+                if not predicate_matches(op.predicate, k, v_obs):
+                    return False, (
+                        f"predicate_read tx {tid} op {op_idx}: row "
+                        f"({k},{v_obs}) in result set but doesn't match "
+                        f"predicate {op.predicate} (SER)")
                 if v_obs == 0:
                     forbids = [pos[w] >= pos[tid] for (w, val) in writers
                                if val not in (None, 0)]
@@ -834,6 +847,11 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
             writers = list(_writers_of_key(sk, obs, k, tid))
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
+                if not predicate_matches(op.predicate, k, v_obs):
+                    return False, (
+                        f"predicate_read tx {tid} op {op_idx}: row "
+                        f"({k},{v_obs}) in result set but doesn't match "
+                        f"predicate {op.predicate} (strict-SER)")
                 if v_obs == 0:
                     forbids = [pos[w] >= pos[tid] for (w, val) in writers
                                if val not in (None, 0)]
