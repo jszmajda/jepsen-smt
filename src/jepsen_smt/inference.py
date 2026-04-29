@@ -243,6 +243,21 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             return False, "; ".join(notes)
         if own_v is not None and own_v == v:
             continue
+        # RYOW (point read): reader has an own preceding write of the
+        # key but observed a different value — universal RYOW violation,
+        # rejected at every isolation level including RC. Without this,
+        # RC silently accepts cross-tx-overwrite-of-own-write reads
+        # that SI/SER correctly reject. Per RED_TEAM_E13_ROUND9 finding 2.
+        if own_v is not None and own_v != v:
+            if own_v == DELETE_SENTINEL:
+                notes.append(
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"reader own-deleted key but observed value (RYOW)")
+            else:
+                notes.append(
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"own latest write was {own_v} (RYOW)")
+            return False, "; ".join(notes)
         if v == 0:
             # v=0 is a legitimate initial value only for initially-populated
             # keys. For insertable keys (some tx INSERTs the key), v=0 must
@@ -267,13 +282,17 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
     # Predicate reads under RC: each (k, v) in the result set must have
     # v reachable (= 0 or some committed write of k yields v) AND v
     # must match the predicate. Sets may differ across reads (phantoms
-    # are RC-permitted).
+    # are RC-permitted) — *except* read-your-own-writes is universal:
+    # any own preceding write/insert/delete contribution must be
+    # consistent with the observed result set. Per RED_TEAM_E13_ROUND9
+    # finding 1.
     for (tid, op_idx), rows in obs.predicate_reads.items():
         if obs.aborted.get(tid, False):
             continue
         op = sk.transactions[tid].ops[op_idx]
         if op.predicate is None:
             continue
+        observed_by_key = dict(rows)
         for (k, v) in rows:
             if not predicate_matches(op.predicate, k, v):
                 notes.append(
@@ -301,6 +320,48 @@ def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     f"predicate_read tx {tid} op {op_idx}: row ({k},{v}) "
                     f"has no committed writer of that value")
                 return False, "; ".join(notes)
+        # RYOW for predicate-reads: for every key k the reader has
+        # touched, the result set must reflect the reader's own latest
+        # write of k.  Initially-populated and insertable keys it has
+        # NOT touched can phantom-vary under RC, so we only iterate own
+        # touched keys.  Per RED_TEAM_E13_ROUND9 finding 1.
+        own_touched_keys = set()
+        for j, prev_op in enumerate(sk.transactions[tid].ops):
+            if j >= op_idx:
+                break
+            if prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE):
+                own_touched_keys.add(prev_op.key)
+        for k in own_touched_keys:
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v is None:
+                continue
+            if own_v == DELETE_SENTINEL:
+                # Reader own-deleted k: must be absent from result.
+                if k in observed_by_key:
+                    notes.append(
+                        f"predicate_read tx {tid} op {op_idx}: row "
+                        f"({k},{observed_by_key[k]}) in result but reader "
+                        f"own-deleted key {k} (RYOW)")
+                    return False, "; ".join(notes)
+                continue
+            # own_v is a concrete value
+            if k in observed_by_key:
+                if observed_by_key[k] != own_v:
+                    notes.append(
+                        f"predicate_read tx {tid} op {op_idx}: key {k} "
+                        f"observed {observed_by_key[k]} but own latest "
+                        f"write was {own_v} (RYOW)")
+                    return False, "; ".join(notes)
+                # observed == own_v; predicate-match was checked above
+            else:
+                # k absent from result: must be because own_v doesn't
+                # match the predicate.
+                if predicate_matches(op.predicate, k, own_v):
+                    notes.append(
+                        f"predicate_read tx {tid} op {op_idx}: own write "
+                        f"({k},{own_v}) matches predicate but row is "
+                        f"missing from result (RYOW)")
+                    return False, "; ".join(notes)
     return True, ""
 
 

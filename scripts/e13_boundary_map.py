@@ -506,6 +506,25 @@ CASES.append(case("pred-read v=0 on insertable key (no v=0 inserter)",
                   "(none)", sk,
                   pred_reads={(0, 0): [(0, 0)]}))
 
+# 43. RC must reject RYOW violations (round-9 finding 1, point read).
+#     T0 writes (0, 7) then reads key 0 = 0. Own-write disagreement.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 7), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("RC RYOW point-read violation",
+                  "(none)", sk,
+                  point_reads={(0, 1): 0}))
+
+# 44. RC must reject RYOW violations (round-9 finding 1, predicate read).
+#     T0 inserts (0, 5) then pred-reads where (0, 5) should match —
+#     if the result is [], that's a RYOW violation.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 5), Op.pr(('eq', 'v', 5))]),
+], n_keys=1)
+CASES.append(case("RC RYOW pred-read missing own-insert",
+                  "(none)", sk,
+                  pred_reads={(0, 1): []}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
