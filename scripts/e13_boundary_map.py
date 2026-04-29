@@ -403,6 +403,53 @@ CASES.append(case("INSERT-DELETE-WRITE-NULL chain (PG UPDATE no-op)",
                   "strict-serializable", sk,
                   point_reads={(0, 3): None}))
 
+# 34. user value -1 doesn't collide with internal DELETE sentinel
+#     (RED_TEAM_E13_ROUND6 finding 1). T0 writes (0, -1); T1 reads -1.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, -1)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("user value -1 (no DELETE_SENTINEL collision)",
+                  "strict-serializable", sk,
+                  point_reads={(1, 0): -1},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 35. T0 writes (0, -1) committed; T1 reads NULL — must be rejected.
+#     Pre-fix the DELETE_SENTINEL collision treated w(k,-1) as a delete
+#     and false-accepted the NULL read.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, -1)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("write -1 then NULL read impossible",
+                  "(none)", sk,
+                  point_reads={(1, 0): None},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 36. cross-tx WRITE-after-DELETE no-op (RED_TEAM_E13_ROUND6 finding 2):
+#     T0 = [w(0, 1), delete(0), w(0, 99)]; T1 reads key 0. The W-D-W
+#     chain leaves the row absent (UPDATE on absent row is no-op).
+#     T1's read should be NULL, not 99.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 1), Op.delete(0), Op.w(0, 99)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("cross-tx W-D-W chain effective DELETE",
+                  "strict-serializable", sk,
+                  point_reads={(1, 0): None},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 37. cross-tx W-D-W chain reading 99 must be rejected — the WRITE after
+#     DELETE is a no-op so the value 99 is never committed.
+sk = Skeleton([
+    Transaction(0, [Op.w(0, 1), Op.delete(0), Op.w(0, 99)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("cross-tx W-D-W reading 99 impossible",
+                  "(none)", sk,
+                  point_reads={(1, 0): 99},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

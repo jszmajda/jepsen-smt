@@ -40,7 +40,14 @@ class InferenceVerdict:
 
 # ---------- Helpers shared across model checks ----------
 
-DELETE_SENTINEL = -1  # value used internally to mark a deleted row
+# Use a distinct singleton string sentinel that cannot collide with any
+# int value a user might legitimately WRITE. Pre-fix, DELETE_SENTINEL
+# was the int -1, which collided with `Op.w(k, -1)` — a user WRITE of
+# -1 was confused for a DELETE, causing both false-positive rejections
+# (legitimate read of -1 → "DELETE_SENTINEL leak") and false-negative
+# acceptances (NULL read after w(k, -1) → falsely accepted as DELETE).
+# Per RED_TEAM_E13_ROUND6 finding 1.
+DELETE_SENTINEL = "__DELETED__"  # value used internally to mark a deleted row
 
 
 def _op_writes_key(op, k: int, v=None) -> bool:
@@ -64,21 +71,43 @@ def _op_write_value(op, k: int):
     return None
 
 
+def _tx_effective_state(sk: Skeleton, tid: int, key: int):
+    """Compute tx `tid`'s effective committed state for `key` under PG
+    row-state semantics:
+      - WRITE = UPDATE: no-op on absent row; sets value on present row.
+      - INSERT: makes row present at inserted value.
+      - DELETE: makes row absent (returns DELETE_SENTINEL).
+    Returns the value the row holds after all ops, or None if the tx
+    didn't touch `key` (or all touches were no-ops). Per RED_TEAM_E13_ROUND6
+    finding 2 (cross-tx parallel of round-5's _own_preceding_write fix).
+    """
+    initial_present = _is_initially_populated(sk, key)
+    present = initial_present
+    last_change = None
+    for op in sk.transactions[tid].ops:
+        if op.kind == OpKind.WRITE and op.key == key:
+            if present:
+                last_change = op.value
+        elif op.kind == OpKind.INSERT and op.key == key:
+            present = True
+            last_change = op.value
+        elif op.kind == OpKind.DELETE and op.key == key:
+            present = False
+            last_change = DELETE_SENTINEL
+    return last_change
+
+
 def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
-    """Yield committed tx ids whose LAST write of `k` produced value `v`.
-    Intermediate writes within a tx are invisible to other txs after
-    commit (MVCC last-write-wins), so only the final write counts when
-    matching against an observed value. INSERT counts; DELETE counts
-    only with v=DELETE_SENTINEL. Per RED_TEAM_E13_ROUND3 finding 1."""
-    for tid, txn in enumerate(sk.transactions):
+    """Yield committed tx ids whose effective committed state for `k`
+    is `v` under PG row-state semantics. Per RED_TEAM_E13_ROUND6
+    finding 2: WRITE-on-absent-row is a no-op cross-tx as well as
+    intra-tx, so a tx with [w(k, x), delete(k), w(k, y)] effectively
+    DELETEs k, not writes y."""
+    for tid in range(sk.n_txns):
         if obs.aborted.get(tid, False):
             continue
-        last_write = None
-        for op in txn.ops:
-            wv = _op_write_value(op, k)
-            if wv is not None:
-                last_write = wv
-        if last_write is not None and last_write == v:
+        effective = _tx_effective_state(sk, tid, k)
+        if effective is not None and effective == v:
             yield tid
 
 
@@ -141,21 +170,18 @@ def _validate_no_sentinel_leak(obs: Observation) -> tuple[bool, str]:
 
 
 def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
-    """Yield (tid, value) for every committed tx writing `key`, excluding
-    a specified tid. For a tx with multiple writes to the same key, only
-    the LAST written value is yielded (MVCC last-write-wins).
-    Considers WRITE, INSERT, and DELETE (DELETE yields DELETE_SENTINEL).
-    Per RED_TEAM_E13_ROUND3 finding 1."""
-    for tid, txn in enumerate(sk.transactions):
+    """Yield (tid, effective_value) for every committed tx whose
+    effective committed state for `key` is non-trivial (it touched key
+    in a way that produced an observable end-state), excluding
+    `exclude_tid`. Effective state is computed under PG row-state
+    semantics — WRITE-on-absent is a no-op. Per RED_TEAM_E13_ROUND6
+    finding 2 (cross-tx parallel of round-5's _own_preceding_write)."""
+    for tid in range(sk.n_txns):
         if tid == exclude_tid or obs.aborted.get(tid, False):
             continue
-        latest = None
-        for op in txn.ops:
-            v = _op_write_value(op, key)
-            if v is not None:
-                latest = v
-        if latest is not None:
-            yield (tid, latest)
+        effective = _tx_effective_state(sk, tid, key)
+        if effective is not None:
+            yield (tid, effective)
 
 
 def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
