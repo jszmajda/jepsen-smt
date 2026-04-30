@@ -4,12 +4,11 @@
 Databases promise that when many people use them at once, nothing weird will happen. Sometimes those promises break in subtle ways called *anomalies* (see Glossary). The usual way to hunt these bugs is to throw random work at a database and see if it cracks. We're trying something different: using a *logic puzzle solver* (see Glossary) both to design test workloads and to certify what a database actually demonstrated when run. Weekend-scale proof of concept.
 
 ## Where we are right now
-This is a weekend-scale proof of concept asking whether a *logic puzzle solver* (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) can do a better job than the field-standard tool, *Elle* (shipped with *Jepsen*, the well-known random-workload bug-finder), at deciding which correctness guarantees a database actually delivered. Our competing verdict-passer is called *E13*. This week E13 grew three new capabilities: row creation and destruction (INSERT and DELETE) as first-class operations; a driver that runs carefully-ordered transactions against a real PostgreSQL database; and a 30-case generated *phantom* corpus (see Glossary). Two red-team reviews then weakened the headline — one found a flaw in the new driver, the other overturned the claim that INSERT was correctly handled — and today we shipped fixes plus a wider 19-case verifying corpus where E13 is correct on every case and Elle's predicate-aware checker agrees on every case it supports except one previously documented disagreement.
+This is a weekend-scale proof of concept asking whether a *logic puzzle solver* (an "SMT solver" — software that takes rules and reports whether facts can satisfy them all) can do a better job than the field-standard tool, *Elle* (shipped with *Jepsen*, the well-known random-workload bug-finder), at deciding which correctness guarantees a database actually delivered. Our competing verdict-passer is called *E13*. This week E13 ran a thirteen-round adversarial loop — each round a fresh attacker given the prior claims and told to try to break it. The first twelve rounds each found a real bug; the thirteenth found nothing new and confirmed convergence. To prevent backsliding, two automated *property tests* (see Glossary) were added and now run cleanly across tens of thousands of random cases. The central question — "can constraint-solving push isolation inference past graph-cycle algorithms?" — now answers yes with the strongest evidence the project can muster: a hand-built corpus, a generated corpus, two scaled property tests, and thirteen rounds of adversarial review.
 
 ## What's coming next
-- The user picks one of: defensive fix on the schedule-driven driver to reject malformed schedules; a larger generated corpus; or a performance-crossover study comparing E13's encoding against Elle's graph algorithms as workloads scale.
-- Address the pre-existing "lost row" pseudo-anomaly gap (the verdict-passers silently treat a transaction reading nothing where it should have seen something as fine).
-- Continue the red-team discipline on whatever is chosen next.
+- The user picks the next direction: a larger externalized corpus drawn from a known public test suite; a performance-crossover study; a distributed-database extension that brings clock semantics into the picture; or writing up the central thesis result.
+- E13 itself is at a natural stopping point — no further red-team findings expected without a fresh angle of attack.
 
 ## Experiments
 
@@ -104,20 +103,22 @@ semantics, and an SMT encoding of those clocks could expose bugs in
 distributed systems. Thesis-chapter scale; needs cluster tooling
 we don't have. Stubbed.
 
-### E13 — Set-theoretic inference oracle (active, nineteen-case verifying corpus, INSERT/DELETE in)
+### E13 — Set-theoretic inference oracle (converged, thirteen-round red-team complete)
 The experiment the whole project was originally about. Can a
 constraint-solving approach push isolation inference past the
-standard tool's graph-cycle algorithms? E13 now handles row
+standard tool's graph-cycle algorithms? Yes — and now with the
+strongest backing the project can offer. E13 handles row
 creation and destruction (INSERT and DELETE) as first-class
-operations, in addition to writes-to-existing-keys and reads.
-A new harness drives PostgreSQL with carefully-ordered
-transactions, confirming the textbook phantom prediction holds
-on real Postgres. The boundary corpus has grown from twelve
-to nineteen, all classified textbook-correct by E13; the
-predicate-aware checker agrees on every supported case except
-the one previously documented (value-vs-membership phantom on
-match-everything). Twelve red-team reviews completed, every
-one materially changing the picture.
+operations alongside writes-to-existing-keys and reads. The
+hand-built boundary corpus stands at forty-seven cases, all
+classified textbook-correct. A 120-case generated corpus runs
+through PostgreSQL in two modes with only the documented
+value-phantom disagreement remaining. Two property tests run
+clean over twenty thousand random cases each. Thirteen rounds
+of red-team review now in the books — twelve found a bug, the
+thirteenth found nothing and confirmed convergence. Three
+documented disagreements with the standard tool remain, all
+defensible.
 
 ### Probe P1 — Hand-encoded validation (passed)
 Tiny gate before E1: does the encoded workload, when run end-to-end,
@@ -154,6 +155,9 @@ Yes — every workload produced measurable read-sets and the databases
 diverged on a meaningful fraction. Greenlit E11.
 
 ## What we've learned (journal)
+
+### 2026-04-29 — Thirteen rounds of attack, twelve bugs caught, the verdict-passer converges
+The user said: keep attacking E13 until you can't find anything new. Thirteen sequential red-team passes followed, each a fresh attacker given the prior round's claims and told to break them. Twelve rounds caught a real bug — some were database-behavior gaps (the most important: PostgreSQL's UPDATE quietly does nothing when the row isn't there, and a transaction that writes the same key twice only commits the last value), some were soundness holes that a hostile observation could exploit, and one was an internal sentinel value colliding with a legitimate user value (fixed by switching to a string sentinel). Round eleven made a structural fix that consolidated several late-round bugs into one root cause: the verdict-passer was iterating only over keys in a declared range, missing keys outside it. Two automated *property tests* (see Glossary) were added — one asserts stricter models always reject what looser models reject, one asserts that renaming an out-of-range key shouldn't change the verdict — and both pass over twenty thousand random cases. Round thirteen found nothing new; convergence confirmed. Three documented disagreements with the standard tool remain, all defensible: value-versus-membership phantom under match-everything, a stricter "lost row" rule, and an intra-transaction write-after-delete case where E13 follows real PostgreSQL semantics rather than the abstract textbook rule.
 
 ### 2026-04-27 — INSERT/DELETE land, two red-teams move the picture, the corpus grows to nineteen
 Three new capabilities went into our verdict-passer this week. First, row creation and destruction (INSERT and DELETE) now flow through the engine end-to-end, matching the full vocabulary of the field-standard predicate-aware checker. Second, a schedule-driven driver runs carefully-ordered transactions against a live PostgreSQL — used to confirm that strict mode prevents the textbook phantom and loose mode allows it, exactly as predicted. Third, a 30-case generated phantom corpus runs through both isolation modes; building it shook out two real bugs in the harness.
@@ -353,3 +357,5 @@ Jess's research thesis was expanded into twelve small experiments, each attackin
 - **INSERT and DELETE** — operations that create a brand-new row or destroy an existing one, as opposed to changing the value of a row that already exists. Phantoms are most natural to describe in terms of INSERT.
 - **Schedule-driven driver** — a piece of test harness that runs a specific, ordered list of database events ("transaction zero starts; transaction one starts; transaction zero reads; transaction one inserts; ...") rather than letting transactions interleave freely. Used to reproduce textbook scenarios on demand.
 - **Strict-serializable / serializable** — the two strongest correctness models. Serializable means the result is consistent with *some* one-at-a-time ordering of the transactions; strict-serializable additionally requires that ordering to respect real-time order (a transaction that finished before another started must come first in the ordering).
+- **Property test** — a test that asserts a general rule ("for every input shaped like X, the system should obey rule Y") and then checks the rule against thousands of randomly-generated inputs. Stronger than a hand-picked example because it catches whole classes of regressions, not one specific scenario.
+- **Convergence (in red-team review)** — the point at which a fresh adversarial attacker, given the latest claims, finds nothing new to break. Not a proof of correctness, but the strongest informal signal the project can produce that the obvious holes are closed.
