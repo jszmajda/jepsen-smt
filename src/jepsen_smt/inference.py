@@ -210,6 +210,31 @@ def _is_initially_populated(sk: Skeleton, key: int) -> bool:
     )
 
 
+def _full_key_universe(sk: Skeleton, obs: Observation, tid: int, op_idx: int,
+                      observed_by_key: dict) -> set:
+    """Return the full key universe for a predicate-read at (tid, op_idx).
+
+    This is `range(sk.n_keys)` ∪ observed result-set keys ∪ keys the
+    reader's tx touched ∪ keys any other (committed or not) tx touched
+    (cross-tx writes/inserts/deletes). Misses on this set inflated
+    SI/SER/strict-SER through R7-R12; the structural fix unifies the
+    iteration domain. Per RED_TEAM_E13_ROUND12 finding 1.
+    """
+    keys = set(range(sk.n_keys)) | set(observed_by_key)
+    for j, prev_op in enumerate(sk.transactions[tid].ops):
+        if j >= op_idx:
+            break
+        if prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE):
+            keys.add(prev_op.key)
+    for other_tid, txn in enumerate(sk.transactions):
+        if other_tid == tid:
+            continue
+        for op in txn.ops:
+            if op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE):
+                keys.add(op.key)
+    return keys
+
+
 # ---------- Read-Committed ----------
 
 def check_rc(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
@@ -456,16 +481,12 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 return False, (
                     f"predicate_read tx {tid} op {op_idx}: row "
                     f"({k},{v_obs}) has no committed writer of that value")
-        # Per RED_TEAM_E13_ROUND11 finding 1: iterate the full key
-        # universe — declared range, observed result keys, and any key
-        # the reader's tx itself touched. Pre-fix this was just
-        # `range(n_keys)`, missing OOR own-writes / observed rows.
-        own_touched = {
-            prev_op.key for j, prev_op in enumerate(sk.transactions[tid].ops)
-            if j < op_idx and prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
-        }
-        all_keys = set(range(sk.n_keys)) | set(observed_by_key) | own_touched
-        for k in all_keys:
+        # Iterate the full key universe per RED_TEAM_E13_ROUND12 finding 1:
+        # range(n_keys) ∪ observed-result keys ∪ own-touched keys ∪
+        # cross-tx-touched keys. Pre-fix some encoders missed cross-tx
+        # OOR writes (uniform inflation invisible to the lattice
+        # property test).
+        for k in _full_key_universe(sk, obs, tid, op_idx, observed_by_key):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
                 # Own preceding DELETE: row is absent at this read regardless
@@ -785,16 +806,12 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 return False, (
                     f"predicate_read tx {tid} op {op_idx}: row "
                     f"({k},{v_obs}) has no committed writer of that value")
-        # Per RED_TEAM_E13_ROUND11 finding 1: iterate the full key
-        # universe — declared range, observed result keys, and any key
-        # the reader's tx itself touched. Pre-fix this was just
-        # `range(n_keys)`, missing OOR own-writes / observed rows.
-        own_touched = {
-            prev_op.key for j, prev_op in enumerate(sk.transactions[tid].ops)
-            if j < op_idx and prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
-        }
-        all_keys = set(range(sk.n_keys)) | set(observed_by_key) | own_touched
-        for k in all_keys:
+        # Iterate the full key universe per RED_TEAM_E13_ROUND12 finding 1:
+        # range(n_keys) ∪ observed-result keys ∪ own-touched keys ∪
+        # cross-tx-touched keys. Pre-fix some encoders missed cross-tx
+        # OOR writes (uniform inflation invisible to the lattice
+        # property test).
+        for k in _full_key_universe(sk, obs, tid, op_idx, observed_by_key):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
                 # Own preceding DELETE: absent regardless of predicate.
@@ -1006,16 +1023,12 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                 return False, (
                     f"predicate_read tx {tid} op {op_idx}: row "
                     f"({k},{v_obs}) has no committed writer of that value")
-        # Per RED_TEAM_E13_ROUND11 finding 1: iterate the full key
-        # universe — declared range, observed result keys, and any key
-        # the reader's tx itself touched. Pre-fix this was just
-        # `range(n_keys)`, missing OOR own-writes / observed rows.
-        own_touched = {
-            prev_op.key for j, prev_op in enumerate(sk.transactions[tid].ops)
-            if j < op_idx and prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
-        }
-        all_keys = set(range(sk.n_keys)) | set(observed_by_key) | own_touched
-        for k in all_keys:
+        # Iterate the full key universe per RED_TEAM_E13_ROUND12 finding 1:
+        # range(n_keys) ∪ observed-result keys ∪ own-touched keys ∪
+        # cross-tx-touched keys. Pre-fix some encoders missed cross-tx
+        # OOR writes (uniform inflation invisible to the lattice
+        # property test).
+        for k in _full_key_universe(sk, obs, tid, op_idx, observed_by_key):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
                 # Own preceding DELETE: absent regardless of predicate.

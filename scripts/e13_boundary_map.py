@@ -546,6 +546,19 @@ CASES.append(case("OOR own-INSERT missing from pred RYOW",
                   "(none)", sk,
                   pred_reads={(0, 1): []}))
 
+# 47. cross-tx OOR-key INSERT missing from pred result with real-time
+#     evidence (round-12 finding 1, uniform-inflation bug). T0 inserts
+#     (5, 100) committed; T1 reads pred(eq,v,100) returning [].
+#     Real-time T0<T1 forces strict-SER to reject (T1 should see (5,100)).
+sk = Skeleton([
+    Transaction(0, [Op.insert(5, 100)]),
+    Transaction(1, [Op.pr(('eq', 'v', 100))]),
+], n_keys=1)
+CASES.append(case("cross-tx OOR INSERT missing from pred (real-time)",
+                  "serializable", sk,
+                  pred_reads={(1, 0): []},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and
