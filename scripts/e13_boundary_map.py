@@ -525,6 +525,17 @@ CASES.append(case("RC RYOW pred-read missing own-insert",
                   "(none)", sk,
                   pred_reads={(0, 1): []}))
 
+# 45. out-of-range key in predicate result-set (round-10 finding 1).
+#     pred-read result includes key 99 but n_keys=1. The per-key loop
+#     in SI/SER/strict-SER only iterates range(n_keys); pre-fix the OOR
+#     row sneaked through. Now caught in per-row pre-pass.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('eq', 'v', 12345))]),
+], n_keys=1)
+CASES.append(case("OOR-key in pred-result (lattice inversion)",
+                  "(none)", sk,
+                  pred_reads={(0, 0): [(99, 12345)]}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

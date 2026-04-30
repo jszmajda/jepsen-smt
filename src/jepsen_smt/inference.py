@@ -427,7 +427,29 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         op = sk.transactions[tid].ops[op_idx]
         if op.predicate is None:
             continue
+        # Per-row pre-pass: every observed row must match the predicate
+        # AND have a committed source (initial-state for populated keys,
+        # or some committed inserter/writer for the value). The per-key
+        # loop below only iterates `range(sk.n_keys)`, so a row whose
+        # key sits outside that range would otherwise slip past every
+        # check. Per RED_TEAM_E13_ROUND10 finding 1.
         observed_by_key = dict(rows)  # k -> v
+        for (k, v_obs) in rows:
+            if not predicate_matches(op.predicate, k, v_obs):
+                return False, (
+                    f"predicate_read tx {tid} op {op_idx}: row "
+                    f"({k},{v_obs}) in result but doesn't match "
+                    f"predicate {op.predicate}")
+            if v_obs == 0 and _is_initially_populated(sk, k):
+                continue
+            sources = list(_writers_of_key_value(sk, obs, k, v_obs))
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v == v_obs:
+                continue
+            if not sources:
+                return False, (
+                    f"predicate_read tx {tid} op {op_idx}: row "
+                    f"({k},{v_obs}) has no committed writer of that value")
         for k in range(sk.n_keys):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
@@ -727,7 +749,27 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         op = sk.transactions[tid].ops[op_idx]
         if op.predicate is None:
             continue
+        # Per-row pre-pass per RED_TEAM_E13_ROUND10 finding 1: every
+        # observed row must match the predicate AND have a committed
+        # source. Catches rows whose key sits outside `range(n_keys)`,
+        # which the per-key loop below skips.
         observed_by_key = dict(rows)
+        for (k, v_obs) in rows:
+            if not predicate_matches(op.predicate, k, v_obs):
+                return False, (
+                    f"predicate_read tx {tid} op {op_idx}: row "
+                    f"({k},{v_obs}) in result but doesn't match "
+                    f"predicate {op.predicate}")
+            if v_obs == 0 and _is_initially_populated(sk, k):
+                continue
+            sources = list(_writers_of_key_value(sk, obs, k, v_obs))
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v == v_obs:
+                continue
+            if not sources:
+                return False, (
+                    f"predicate_read tx {tid} op {op_idx}: row "
+                    f"({k},{v_obs}) has no committed writer of that value")
         for k in range(sk.n_keys):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
@@ -922,7 +964,24 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         op = sk.transactions[tid].ops[op_idx]
         if op.predicate is None:
             continue
+        # Per-row pre-pass per RED_TEAM_E13_ROUND10 finding 1.
         observed_by_key = dict(rows)
+        for (k, v_obs) in rows:
+            if not predicate_matches(op.predicate, k, v_obs):
+                return False, (
+                    f"predicate_read tx {tid} op {op_idx}: row "
+                    f"({k},{v_obs}) in result but doesn't match "
+                    f"predicate {op.predicate}")
+            if v_obs == 0 and _is_initially_populated(sk, k):
+                continue
+            sources = list(_writers_of_key_value(sk, obs, k, v_obs))
+            own_v = _own_preceding_write(sk, tid, op_idx, k)
+            if own_v == v_obs:
+                continue
+            if not sources:
+                return False, (
+                    f"predicate_read tx {tid} op {op_idx}: row "
+                    f"({k},{v_obs}) has no committed writer of that value")
         for k in range(sk.n_keys):
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
