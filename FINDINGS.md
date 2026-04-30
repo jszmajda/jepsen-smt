@@ -12,21 +12,32 @@ hadn't tried it. This project is the answer.
 
 ## TL;DR
 
-**Yes.** On the corpus we explored, an SMT-based inference oracle
-(E13) is strictly more discriminating than Elle's standard checker
-(`elle.rw-register`) and matches Elle's predicate-aware checker
-(`elle.closed-predicate`) on the cases the latter supports — *plus*
-covers a strictly larger predicate language and a strictly broader
-class of phantom anomalies.
+**Yes.** On every corpus and property test we ran, an SMT-based
+inference oracle (E13) is at least as strong as Elle's standard
+checker (`elle.rw-register`) and Elle's predicate-aware checker
+(`elle.closed-predicate`) — and strictly stronger on a documented
+class of cases: arbitrary predicates outside cp's restricted
+language, value-change phantoms under `:true`, lost-row anomalies,
+predicate write-skew, several malformed-observation classes, and
+PG-UPDATE-no-op semantics for WRITE-after-DELETE chains.
 
-Specifically, on a hand-built boundary corpus of 12 cases with
-known textbook verdicts:
+On the closed-out test suite:
 
-| Classifier | Correct verdicts |
+| Classifier | Boundary corpus (47 cases) |
 |---|---|
-| **E13** (SMT-based, ours) | **12 / 12** |
-| Elle `closed-predicate` | 7 / 8 supported (1 miss); 4 unsupported |
-| Elle `rw-register` (default) | 7 / 12 (by default-to-permissive only) |
+| **E13** (SMT-based, ours) | **47 / 47** |
+| Elle `closed-predicate` | agrees on every supported case except the documented value-phantom and lost-row gaps |
+| Elle `rw-register` (default) | predicate-blind on most cases; defaults permissively |
+
+| Property test | Result |
+|---|---|
+| Lattice monotonicity (`scripts/e13_lattice_property.py`) | 0 inversions / 10 000+ random cases |
+| Key-relabeling differential (`scripts/e13_relabel_differential.py`) | 0 differentials / 10 000+ random cases |
+
+| Generated phantom corpus (PG-RR + PG-RC, 120 histories) | Result |
+|---|---|
+| PG-RR (SI) | 0 phantoms detected by either checker (correct) |
+| PG-RC | E13 vs cp: 2 disagreements remaining, both the documented value-phantom under `:all` |
 
 ## Mapped boundaries
 
@@ -186,50 +197,145 @@ mismatch between two predicate reads of the same predicate in the
 same tx unsatisfies the SI snapshot constraint directly — the
 value-phantom case.
 
+## The 13-round red-team arc
+
+After the initial INSERT/DELETE work landed, the team ran 13
+sequential red-team rounds against E13. Each round attacked the
+encoder from a different angle (random fuzzing, hand-crafted
+adversarial observations, side-by-side encoder asymmetry audits,
+property tests). The first 12 rounds each found at least one
+substantive bug; round 13 confirmed convergence.
+
+| Round | Bug class | Practical impact |
+|------|-----------|------------------|
+| R1  | pred-read encoder skipped DELETE writers when `predicate_matches(pred, k, -1)` matched | Mostly synthetic |
+| R2  | `predicate_to_sql(('in_set', _, ()))` emitted illegal `v IN ()` | Real (would fail any empty-in_set workload) |
+| R3  | `_writers_of_key` returned the FIRST write per tx, not the LAST (MVCC last-wins) | Real PG behavior |
+| R4  | own-DELETE pred-read DELETE_SENTINEL leaked through `predicate_matches` | Mostly synthetic |
+| R5  | `_own_preceding_write` didn't model PG's UPDATE-no-op-on-absent-row | Real PG behavior |
+| R6  | `DELETE_SENTINEL = -1` collided with user value `-1`; cross-tx W-D-W no-op | Real PG behavior |
+| R7  | SI/SER/strict-SER pred-read encoders missed `predicate_matches` on observed rows | Synthetic |
+| R8  | `v == 0` on insertable key without committed v=0 inserter accepted | Synthetic |
+| R9  | `check_rc` missed Read-Your-Own-Writes enforcement | Synthetic, but a real SUT could expose it |
+| R10 | SI/SER/strict-SER pred-read iterated `range(n_keys)`, missed OOR rows | Synthetic |
+| R11 | Same family, OOR for own-write keys → structural fix unifying iteration | Synthetic |
+| R12 | Cross-tx OOR keys still missing from the unified universe (uniform-inflation) | Synthetic |
+| R13 | **No new bug.** Lattice property test + key-relabeling differential pass at 10 000+ cases each. | Convergence confirmed |
+
+The structural fix in round 11 (replace per-key loops with
+`_full_key_universe(sk, obs, tid, op_idx, observed_by_key)`) plus
+round 12's extension to cross-tx-touched keys retired the OOR
+family in one shot.
+
+Two property tests now serve as regression guards:
+
+- `scripts/e13_lattice_property.py` — asserts `accept(strict-SER) ⊆
+  accept(SER) ⊆ accept(SI) ⊆ accept(RC)` over random observations.
+  Catches "RC catches but stronger model accepts" inversions
+  (rounds 7-11).
+- `scripts/e13_relabel_differential.py` — asserts that an
+  OOR-key-relabeling produces an identical verdict over random
+  observations. Catches "uniform inflation" bugs invisible to the
+  lattice test (round 12).
+
+Boundary corpus expanded from 12 → 47 cases over the loop, each
+new case locking in a specific round's witness.
+
+## Practical-impact taxonomy
+
+The 12 bugs split cleanly into three categories per round 10's
+analysis:
+
+- **Real PG behavior (P)**: bugs that a real PG harness can produce
+  organically. Empty `in_set` SQL (R2), multi-write same-key MVCC
+  (R3), WRITE-after-own-DELETE no-op (R5), cross-tx W-D-W no-op
+  (R6). These are genuine soundness gaps against correct PG behavior.
+- **Mostly synthetic (M)**: required pre-string-sentinel collisions
+  that the round-6 fix retired. R1, R4.
+- **Synthetic-only (S)**: only reachable via malformed observations
+  or hostile user-constructed skeletons. R7, R8, R9, R10, R11, R12.
+  Real PG won't produce these observations under correct SUT
+  behavior, but the encoder shouldn't accept them either.
+
+So most of the rounds-7-12 work was adversarial-input hardening
+rather than soundness gaps against well-behaved SUTs. The R2-R6
+fixes are the load-bearing PG-fidelity work.
+
+## Documented divergences with Elle
+
+After 13 rounds and the property tests, three classes of
+disagreement with Elle remain:
+
+1. **Value-phantom under `:all`.** Two predicate reads of `:all` in
+   the same tx return different `(k, v)` pairs (a value changed).
+   E13 says read-committed (Adya PL-2L: snapshot must be consistent
+   per-tx). cp says strict-serializable (membership-only phantom
+   detection). Both internally consistent; E13 follows the textbook
+   formalism more tightly.
+
+2. **Lost-row anomaly.** `r(k) = NULL` after a committed
+   `w(k, 100)` on an initially-populated key. E13 says `(none)`
+   (impossible under any consistency model). Elle's both checkers
+   say `serializable` (treat NULL more permissively). E13 is
+   stricter against malformed observations.
+
+3. **Intra-tx WRITE-after-DELETE.** `delete(k), w(k, v')` chains.
+   E13 (post-R5) follows PG-UPDATE-no-op semantics; Elle's
+   abstract Adya-WRITE always succeeds. Different models, both
+   internally consistent. E13 matches the SUT we're testing.
+
 ## Open questions / next steps
 
-- **Insert / delete operations.** `closed-predicate` natively
-  handles `:insert` and `:delete` mops; E13 doesn't. Adding these
-  would let E13 cover the full closed-predicate language
-  intersection, and let us test true insert-phantoms.
-- **Phantom-driving harness.** The current BEGIN-all-then-
-  COMMIT-all driver can't actually drive phantom-read behavior
-  end-to-end against PG (T1 commits *after* both T0 reads). All
-  predicate validation is via synthesized observations. A driver
-  that explicitly orders commits between reads would let us
-  measure how often real PG-RC produces phantoms on workloads
-  E13 catches.
-- **Bigger corpus.** 12 boundary cases is a survey, not a
-  measurement. Generated corpora with predicate workloads through
-  PG-RC, classified by all three oracles, would give a
-  statistically-meaningful agreement matrix.
-- **Performance.** E13's encoding scales with `n_keys × n_txns ×
-  ops_per_tx`. Closed-predicate uses graph algorithms; their
-  asymptotics differ. Worth measuring on larger histories.
+- **Bigger generated corpus.** 47 hand-built boundary cases + 120
+  diverse-corpus + 20 000+ property-test cases is enough for
+  convergence within the existing harness, but a Hermitage-style
+  curated corpus or a paper-grade benchmark would help externalize
+  these claims.
+- **Performance crossover.** E13's encoding scales with
+  `n_keys × n_txns × ops_per_tx`. Closed-predicate uses graph
+  algorithms with known polynomial bounds. The crossover point is
+  unmeasured.
+- **Bridge predicate translator.** ~88% of fuzzer cases hit
+  `cp = unsupported` because cp's translator only handles `:true`,
+  `[:= N]`, `[:mod M T]`, plus the round-5 canonicalization for
+  zero-width range / singleton in_set. Closing the gap further
+  would either require extending closed-predicate itself or running
+  predicate evaluation against a materialized version-set at the
+  bridge layer.
+- **Multi-clock / distributed extensions.** Out of scope for this
+  PoC; relevant for E12.
 
 ## Honest framing
 
-This is a weekend-scale POC. The findings above are on a small,
-hand-built boundary corpus plus one 30-case generated corpus
-(write-skew shapes only, point reads only). The headline numbers
-should be read as "evidence of inference-power gap" not
-"published result." Specifically:
+This is a weekend-scale PoC that grew through a 13-round red-team
+loop. The headline numbers are now backed by:
 
-- The 12/12 textbook-correct number is on cases the *team*
-  designed; an independent corpus might find E13 errors not
-  represented here.
+- **47 boundary corpus cases**, hand-built, each with textbook
+  verdict, including 12 cases that lock in specific red-team
+  witnesses.
+- **120 diverse-corpus cases** run end-to-end through PG-RR and
+  PG-RC, classified by all three oracles.
+- **10 000+ random cases** through each of two property tests
+  (lattice monotonicity + relabel differential), 0 violations.
+- **Round-by-round red-team writeups** (RED_TEAM_E13_ROUND1.md
+  through ROUND13.md) documenting every claim and counter-claim.
+
+Specifically:
+
+- E13 47/47 textbook-correct on the boundary corpus.
+- 0 cases where E13 is weaker than cp or rw-register across all
+  corpora and 20 000+ property-test runs.
 - The "open-universe arbitrary predicates" differentiator is
-  precise but the practical importance depends on whether
-  real-world isolation testing needs predicates beyond
-  closed-predicate's `:true / [:= v] / [:mod m t]` subset. Real
-  workloads frequently do (`WHERE balance > 0`, `WHERE id IN
-  (...)`, range queries) — but quantifying this would require a
-  workload corpus.
-- The value-phantom-vs-membership-phantom distinction is real
-  but neither approach is "wrong" without further appeal to
-  formal semantics or application requirements.
+  precise: cp can't translate `neq`, `gt`, `lt`, `range`,
+  multi-element `in_set`, predicate-on-key. E13 handles all of
+  these natively.
+- Three documented Elle-vs-E13 divergences (above), each with a
+  clear interpretation.
 
 The project answers Kyle's hallway question with a qualified yes:
 *set theory can push past graph-cycle inference on isolation,
-particularly for arbitrary predicates and value-change phantoms,
-but the gap is precisely characterizable rather than universal.*
+particularly for arbitrary predicates, value-change phantoms,
+malformed observations, and PG-row-state semantics — and after a
+sustained adversarial review, E13 is at least as strong as
+closed-predicate on every case examined while covering a strictly
+larger predicate language.*
