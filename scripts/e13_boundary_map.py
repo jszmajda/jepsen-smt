@@ -536,6 +536,16 @@ CASES.append(case("OOR-key in pred-result (lattice inversion)",
                   "(none)", sk,
                   pred_reads={(0, 0): [(99, 12345)]}))
 
+# 46. OOR own-INSERT missing from pred result (round-11 finding 1).
+#     T0 inserts key 99 at value 5 (OOR — n_keys=1), then pred-reads
+#     eq,v,5. Empty result violates RYOW; pre-fix only RC caught this.
+sk = Skeleton([
+    Transaction(0, [Op.insert(99, 5), Op.pr(('eq', 'v', 5))]),
+], n_keys=1)
+CASES.append(case("OOR own-INSERT missing from pred RYOW",
+                  "(none)", sk,
+                  pred_reads={(0, 1): []}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

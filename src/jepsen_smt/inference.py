@@ -196,8 +196,14 @@ def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int
 
 
 def _is_initially_populated(sk: Skeleton, key: int) -> bool:
-    """True if key exists in the universe at history start. False if
-    some tx INSERTs the key (so the harness skips pre-populating it)."""
+    """True if key exists in the universe at history start with value 0.
+    False if (a) some tx INSERTs the key (so the harness skips
+    pre-populating it), or (b) the key sits outside the declared
+    universe `range(sk.n_keys)` and is not insertable. Out-of-range
+    keys are not initially populated — they don't exist at all unless
+    a tx explicitly INSERTs them. Per RED_TEAM_E13_ROUND11 finding 1."""
+    if key < 0 or key >= sk.n_keys:
+        return False
     return not any(
         op.kind == OpKind.INSERT and op.key == key
         for txn in sk.transactions for op in txn.ops
@@ -450,7 +456,16 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 return False, (
                     f"predicate_read tx {tid} op {op_idx}: row "
                     f"({k},{v_obs}) has no committed writer of that value")
-        for k in range(sk.n_keys):
+        # Per RED_TEAM_E13_ROUND11 finding 1: iterate the full key
+        # universe — declared range, observed result keys, and any key
+        # the reader's tx itself touched. Pre-fix this was just
+        # `range(n_keys)`, missing OOR own-writes / observed rows.
+        own_touched = {
+            prev_op.key for j, prev_op in enumerate(sk.transactions[tid].ops)
+            if j < op_idx and prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
+        }
+        all_keys = set(range(sk.n_keys)) | set(observed_by_key) | own_touched
+        for k in all_keys:
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
                 # Own preceding DELETE: row is absent at this read regardless
@@ -770,7 +785,16 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 return False, (
                     f"predicate_read tx {tid} op {op_idx}: row "
                     f"({k},{v_obs}) has no committed writer of that value")
-        for k in range(sk.n_keys):
+        # Per RED_TEAM_E13_ROUND11 finding 1: iterate the full key
+        # universe — declared range, observed result keys, and any key
+        # the reader's tx itself touched. Pre-fix this was just
+        # `range(n_keys)`, missing OOR own-writes / observed rows.
+        own_touched = {
+            prev_op.key for j, prev_op in enumerate(sk.transactions[tid].ops)
+            if j < op_idx and prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
+        }
+        all_keys = set(range(sk.n_keys)) | set(observed_by_key) | own_touched
+        for k in all_keys:
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
                 # Own preceding DELETE: absent regardless of predicate.
@@ -982,7 +1006,16 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                 return False, (
                     f"predicate_read tx {tid} op {op_idx}: row "
                     f"({k},{v_obs}) has no committed writer of that value")
-        for k in range(sk.n_keys):
+        # Per RED_TEAM_E13_ROUND11 finding 1: iterate the full key
+        # universe — declared range, observed result keys, and any key
+        # the reader's tx itself touched. Pre-fix this was just
+        # `range(n_keys)`, missing OOR own-writes / observed rows.
+        own_touched = {
+            prev_op.key for j, prev_op in enumerate(sk.transactions[tid].ops)
+            if j < op_idx and prev_op.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
+        }
+        all_keys = set(range(sk.n_keys)) | set(observed_by_key) | own_touched
+        for k in all_keys:
             own_v = _own_preceding_write(sk, tid, op_idx, k)
             if own_v is not None:
                 # Own preceding DELETE: absent regardless of predicate.
