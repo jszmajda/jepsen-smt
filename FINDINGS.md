@@ -1,29 +1,71 @@
 # Set-Theoretic Adya Inference: Findings
 
-This document collects what we learned from the project's central
-question: *can a constraint-solving (SMT-based) approach push the
-Adya isolation-inference problem further than the field-standard
-graph-cycle algorithms (Elle)?*
+This document tells the full arc of a research project that started as
+a hallway question — *can set theory go further than Elle's graph
+algorithms on the Adya isolation-inference problem?* — and ended in a
+different place than it started: a constraint-based substrate that
+exposes a **family of consistent stories** behind a predicate-bearing
+observation, plus an **experiment-guider** that progressively narrows
+that family by issuing targeted probes against a real database.
 
-The motivation: Jess and Kyle Kingsbury (Aphyr, creator of Jepsen
-and Elle) had a hallway conversation at a conference about whether
-set theory could be used to attack the inference problem. Kyle
-hadn't tried it. This project is the answer.
+The original conversation between Jess Szmajda and Kyle Kingsbury
+(Aphyr, creator of Jepsen and Elle) framed the question as a head-to-
+head: SMT solver vs. cycle-detection on the same DSG. The honest answer
+to that head-to-head is *no, not on its own ground* — set theory does
+not "win" cycle detection, because the underlying inference problem is
+informationally equivalent. But the constraint-based encoding turned
+out to natively expose something Elle's graph approach does not: the
+*ghost family* implied by an open-universe, predicate-bearing
+observation. Once we built the API to expose it and a guider to narrow
+it, the answer to a different and arguably more useful question — *can
+set theory expose and narrow the family of stories consistent with a
+predicate observation?* — is **yes, end-to-end against real PostgreSQL.**
 
 ## TL;DR
 
-**Yes.** On every corpus and property test we ran, an SMT-based
-inference oracle (E13) is at least as strong as Elle's standard
-checker (`elle.rw-register`) and Elle's predicate-aware checker
-(`elle.closed-predicate`) — and strictly stronger on a documented
-class of cases: arbitrary predicates outside cp's restricted
-language, value-change phantoms under `:true`, lost-row anomalies,
-predicate write-skew, several malformed-observation classes, and
-PG-UPDATE-no-op semantics for WRITE-after-DELETE chains.
+- **Original question (head-to-head DSG inference): answered partially.**
+  E13, our Z3-based oracle, is type-correct, sound, and on every
+  translatable case agrees with Elle's `closed-predicate`. The
+  "set-theoretic advance over graph algorithms" framing did not survive
+  cumulative review (`CRITIQUE_E13.md`, `REPORT_E13.md`): asking Z3
+  "does some valid serial order exist?" is informationally identical
+  to "is the DSG acyclic?". E13's predicate-coverage advantage over
+  `closed-predicate` is real but is a *bridge-translator* gap, not an
+  algorithmic one.
+- **Pivot question (ghost-family characterization): answered
+  affirmatively.** The constraint substrate naturally represents a
+  family of consistent worlds; we built `extract_ghost_family` to
+  expose it as structured data, a probe ranker to choose narrowing
+  experiments, and a closed-loop demo against PostgreSQL REPEATABLE
+  READ that converges in **one iteration** on the headline workload
+  (family size 3 → 1, Shannon entropy 1.585 → 0.000 bits) and in
+  **two iterations** on a 2-free-position adversarial case
+  (family size 12 → 4 → 2; free positions 2 → 1 → 0).
+- **What carried through:** 13 rounds of red-team review on E13 left
+  the substrate sound; four parallel substrate-hardening teams
+  (A/B/C/D) closed two further soundness gaps (H17 cross-tx
+  INSERT/DELETE ordering and H18 pure-WRITE-on-insertable) before the
+  guider was built on top of it.
 
-On the closed-out test suite:
+## Project arc in three chapters
 
-| Classifier | Boundary corpus (47 cases) |
+The work has three distinct chapters. Each chapter's evidence and
+limitations are described below; later chapters build on earlier ones
+without invalidating them.
+
+### Chapter 1 — Type-correct oracle, hardened by 13 rounds of red-team
+
+The first phase of the project built E13: an SMT-based isolation-
+inference oracle that takes an Adya-style observation (skeleton +
+reads + predicate-read result-sets + commit/abort flags) and emits a
+verdict (RC / SI / SER / strict-SER / none) by encoding the consistency
+constraints as a Z3 satisfiability query and returning the strongest
+passing model. PG row-state semantics — INSERT, DELETE, the
+WRITE-on-absent no-op — are baked in.
+
+Empirical anchor (held into Chapter 3 unchanged):
+
+| Classifier | Boundary corpus (47 hand-built cases at end of R13) |
 |---|---|
 | **E13** (SMT-based, ours) | **47 / 47** |
 | Elle `closed-predicate` | agrees on every supported case except the documented value-phantom and lost-row gaps |
@@ -31,8 +73,8 @@ On the closed-out test suite:
 
 | Property test | Result |
 |---|---|
-| Lattice monotonicity (`scripts/e13_lattice_property.py`) | 0 inversions / 10 000+ random cases |
-| Key-relabeling differential (`scripts/e13_relabel_differential.py`) | 0 differentials / 10 000+ random cases |
+| Lattice monotonicity (`scripts/e13_lattice_property.py`) | 0 inversions / 10,000+ random cases |
+| Key-relabeling differential (`scripts/e13_relabel_differential.py`) | 0 differentials / 10,000+ random cases |
 
 | Generated phantom corpus (PG-RR + PG-RC, 120 histories) | Result |
 |---|---|
