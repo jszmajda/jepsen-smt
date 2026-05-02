@@ -699,6 +699,70 @@ Per-team Round 2 disposition:
   audit cases for F3/F5 robustness probes, optionally add a small
   fuzzer-driven differential against the bridge.
 
+### Phase 2 outcome — Team E rounds 1-3 (+ rework per round) (2026-05-02)
+
+Phase 2 guider tier CLOSED. End-to-end demo against real PostgreSQL
+REPEATABLE READ converges in one iteration on the headline workload;
+adversarial 2-free-position case iterates >1 round, demonstrating
+real iterative narrowing.
+
+**Round 1 — GhostFamily API (H12).** E1 + E1' rework. Built
+`src/jepsen_smt/ghost_family.py` exposing `extract_ghost_family(obs)`
+returning `forced_versions / free_versions / per_level / consistent_with
+/ family_size / unresolved_versions`. R1 PARTIAL with five findings
+(F1 RYOW labeling, F2 per-level lumping, F3-F5 minor); E1' rework
+closed all five. R1' verified detection-power on each fix; surfaced
+two new findings (F2' RC under-count, F5' truncated-budget false
+forced) carried as known limitations into E2.
+
+**Round 2 — probe ranker (H14a).** E2 + E2' rework. Built
+`src/jepsen_smt/experiment_guider.py` with three probe types: point-
+pin, predicate-split, unresolved-point-pin. Information-gain scoring
+via Shannon entropy reduction. R2 found three E3-blocking issues:
+F-A "conservative under-promise" framing was wrong (estimate
+overshoots under correlated ghosts), F-B mock-execute didn't match
+schedule semantics, F-C `attach_probe_to_skeleton` IndexError. E2'
+rework closed all three: added `attach_probe_to_skeleton(obs, probe)`
+helper and `attach_probe_observation(obs, probe, results)` companion;
+rewrote mock-execute schedule-faithfully; reframed "best-effort
+estimate, NOT a lower bound." R2' verified all five and surfaced
+I-3 (helper hardcodes after-all-commits timing — exactly what E3
+needed to extend).
+
+**Round 3 — end-to-end Aphyr demo (H14).** E3 PARTIAL — plumbing
+worked but family didn't narrow under PG-RC; experimenter diagnosed
+the encoder treating probe-tx as having independent snapshot. R3
+red-team accepted the diagnosis BUT demonstrated empirically that
+**the demo CAN narrow** with two changes: switch to PG-RR (RC has
+no snapshot constraints to propagate) and use retroactive-prepend
+as the merge step (reuses existing `_modify_observation_with_ghost_pin`).
+E3' rework implemented both: new schedule (T1 commits before T0,
+T0 begins, T2 commits during T0, T0 commits last); merge step calls
+`_modify_observation_with_ghost_pin` with the probe's PG-observed
+value. R3' verified literally — initial obs strict-SER consistent
+with family_size=3, H=1.585 bits, 1 free position; after 1 probe
+iteration family_size=1, H=0.000, 0 free, convergence_reason=resolved.
+Real PG calls confirmed (2 per loop). Adversarial 2-free-position
+case iterates >1 round (12 → 4 → 2 family sizes) — convergence is
+not a 1-iteration fluke.
+
+H12 status: **SUPPORTED.** GhostFamily API matches `classify` on
+29/29 boundary cases; per-level decomposition exposes information
+the existing oracle hides.
+
+H14 status: **SUPPORTED end-to-end against real PostgreSQL.** The
+guider's top-1 probe collapses ≥50% of free positions to forced
+(1 → 0 in the headline case, 100%); iteration converges in a small
+number of rounds (1 for headline, 2 for adversarial 2-free case).
+Narrowing comes from a real PG observation, not synthetic simulation.
+
+H14a (probe ranker) status: SUPPORTED with named caveats —
+information-gain estimate is best-effort (can overshoot under
+correlated ghosts or naive scheduling); the schedule-aligned helper
+is currently hand-coded for the demo (not generalized).
+
+**Phase 3 GATE: GREEN.** Proceed to wrap-up.
+
 ### Phase 1 outcome — Round 4 (+R5 for Team B) (2026-05-02)
 
 Phase 1 substrate hardening CLOSED. All four teams' fixes survived their
