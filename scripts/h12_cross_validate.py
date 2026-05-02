@@ -45,7 +45,10 @@ def main() -> int:
     print("Cross-validating GhostFamily.consistent_with vs classify().per_model")
     print()
 
-    selected = pred_cases[:10]  # 10 cases (well above 5+ acceptance)
+    # Per RED_TEAM_H12_GHOST_FAMILY F3: validate ALL predicate-bearing
+    # cases (was [:10]). The "29/29" claim was true but the script
+    # only demonstrated 10/29.
+    selected = pred_cases
     results: list[tuple[str, bool, str]] = []
     for case in selected:
         try:

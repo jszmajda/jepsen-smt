@@ -72,7 +72,11 @@ def case_aphyr_range():
     # T1 inserts (1, 75) — within the predicate range.
     # T2 inserts (2, 200) — outside the predicate range.
     # The empty observation must be consistent with each key being
-    # absent (unborn) or holding a value outside [50, 100].
+    # absent (unborn) or holding a value outside [50, 100]. Under the
+    # post-F2-fix per-level decomposition: at strict-SER report level,
+    # T2 must commit AFTER T0's snapshot (real-time), so key 2 is
+    # forced ABSENT (200 only consistent at weaker levels — see
+    # family.per_level for the explicit per-level breakdown).
     sk = Skeleton([
         Transaction(0, [Op.pr(('range', 'v', 50, 100))]),
         Transaction(1, [Op.insert(1, 75)]),
@@ -88,6 +92,15 @@ def case_aphyr_range():
         value_space={0, 25, 50, 75, 100, 200, None},
     )
     print(family.summarize())
+    print()
+    print("per-level for (T0, k=2):")
+    for lvl in ("strict-serializable", "serializable",
+                "snapshot-isolation", "read-committed"):
+        cands = family.per_level.get((0, 2, lvl), set())
+        pretty = sorted(
+            ("ABSENT" if v is None else repr(v)) for v in cands
+        )
+        print(f"    {lvl}: {{{', '.join(pretty)}}}")
     print()
     base = classify(obs)
     print(f"baseline classify().per_model = {base.per_model}")
