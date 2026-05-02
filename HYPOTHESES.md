@@ -114,7 +114,22 @@ predicate workloads when commits are interleaved.
 **Status:** OPEN. Gated by H7 and H8.
 
 ### H10 — The closed-predicate bridge translation is faithful (no Elle-side bugs introduced by our translation that bias the comparison toward E13)
-**Status:** OPEN. Standalone red-team review pending.
+**Status:** SUPPORTED with caveats (2026-05-02, Team D round 1).
+**Evidence:** 12/12 boundary cases match on strongest-consistency for both
+rw-register and closed-predicate (`H10_BRIDGE_AUDIT.md`); 12/12 anomaly-
+type sets match; 12/12 adversarial probes match. Time-reversal probe
+confirms the post-2026-04-26 realtime-passing fix is intact.
+**Red-team verdict:** SUPPORTS_CLAIM (`RED_TEAM_H10_BRIDGE.md`). Mutation
+testing: 4/5 mutation classes caught directly by the 12-case audit; 1/5
+(drop `:time` from `build-cp-history`) caught only by probe 11. So the
+realtime sub-claim depends on the probe, not on the main 12 cases.
+**Caveats from R1:**
+- F1: docstring claims `[:mod m t]` is supported but `translate-predicate`
+  has no `mod` arm — silent-degradation risk if E13 ever emits one.
+- F3: `predicate_reads` defaults silently to `[]` for missing keys.
+- F4: very-long histories with degenerate values throw cp's
+  `:multiple-writes-of-same-value`; bridge doesn't catch.
+- F5: double-INSERT same key in same tx silently accepted.
 
 ## New hypotheses (2026-05-02 strategic pivot)
 
@@ -127,10 +142,30 @@ The pivot is to expose the family as the system's primary output, not its
 inhabitedness.
 
 ### H11 — For predicate-bearing histories, the relevant object is the family-of-DSGs implied by candidate invisible-version assignments, not a single DSG
-**Status:** OPEN — direct restatement of Aphyr's framing.
-**Test:** find a small example where two distinct invisible-version
-assignments yield DSGs with different cycle structure; show E13's
-encoding admits both and that this distinction is operationally useful.
+**Status:** PARTIALLY SUPPORTED, claim 4 OVERTURNED (2026-05-02, Team A round 1).
+**Evidence:** `H11_FAMILY_DEMO.md` builds a 3-tx history where two distinct
+invisible-version assignments yield DSGs with different cycle structure
+(one cyclic at SER, one acyclic). E13's encoding admits both as members
+of the same family. A-forced and B-anchored variants are externally
+distinguishable from the ambiguous case.
+**Red-team verdict:** WEAKENS_CLAIM (`RED_TEAM_H11_FAMILY.md`).
+- Claim 1 (DSGs structurally distinct) survives.
+- Claim 2 (E13 admits both) survives — but the family is *3* members
+  not 2; experimenter missed the `T2 < T0 < T1` schedule.
+- Claim 3 (A-forced and B-anchored externally distinguishable) survives.
+- **Claim 4 (operational utility over cp) OVERTURNED.** Re-encoding the
+  demo with `('eq', 'v', 50)` instead of `('lt', 'v', 100)` shows cp
+  matches E13 on all three demo cases. The H11 demo is operationally a
+  *predicate-translator gap* demo, not a *family-power* demo. With
+  cp-translatable predicates, cp does everything E13 does.
+- **Reversal: cp is STRICTER than E13 on a 4-tx wrinkle variant.**
+  Constructed case where E13 says strict-ser PASS via a
+  `T2 < T0 < T1 < T3` model (DELETE-before-INSERT) but cp REJECTS at
+  SER with `G-single-item`. E13's family is over-permissive, admits
+  physically-implausible serial orders cp correctly excludes.
+**Restatement:** H11 is a *predicate-coverage* advance over cp (handles
+`lt`/`range`/etc.), not a *family-power* advance.
+**Spawned new finding:** see H17 below.
 
 ### H12 — E13 can produce a first-class GhostFamily output: forced versions, free versions, and per-isolation-level family acceptance
 **Status:** OPEN — substrate exists, output API doesn't. Implementing
@@ -156,17 +191,86 @@ top-1 probe collapses ≥50% of free positions to forced; iteration
 converges in a small number of rounds.
 
 ### H15 — Set-theoretic algebra over predicate version-sets is operationally tractable on real workloads
-**Status:** OPEN. The most direct realization of "set theory beats
-graphs" as Aphyr framed it. Operations: VSet intersection, projection,
-complement, narrowing under additional observations.
-**Test:** implement VSet operations symbolically (not via enumeration)
-and demonstrate narrowing on cases where enumeration is intractable.
+**Status:** PARTIALLY SUPPORTED with concrete soundness bug (2026-05-02, Team C round 1).
+**Evidence:** `src/jepsen_smt/vset.py` implements predicate algebra with
+`intersect`, `union`, `complement`, `project`, `narrow`,
+`universal_emptiness_check`. `H15_VSET_DEMO.md` shows six demos:
+finite-universe intersection composes 5 predicates in 0.011ms; open-V
+narrowing returns forced values; symbolic emptiness check decides
+`(gt v 100) ∧ (lt v 50)` UNSAT in 0.65ms with no enumeration.
+**Red-team verdict:** PARTIALLY_SUPPORTED with 7 substantive issues
+(`RED_TEAM_H15_VSET.md`):
+- **A1 SOUNDNESS BUG**: `forced_value` silently truncates the alt-search
+  by `search_lo`/`search_hi`; if any alt lies outside the window the
+  function lies and returns a wrong forced value.
+- **A2 dead code**: `Snapshot.initial_zero` flag has no observable
+  effect — `narrow` and `universal_emptiness_check` never call
+  `initial_constraint_for`.
+- **A3 silent degradation**: `complete=True` over `key_universe=None`
+  is a `pass`-branch — caller asks complete, gets partial, no warning.
+- **A5 framing gap**: VSet narrows a fixed snapshot; `check_si` searches
+  over snapshot assignments. They answer different questions.
+- **A6**: `RecursionError` at N=1000 chained intersects; "O(1) at AST
+  level" is true per-call, misleading for long chains.
+- **A8**: Aphyr's `v % 2 = 0` example requires enumeration — vocabulary
+  has no `mod` predicate; the only encoding is large `in_set`.
+- **A9**: `universal_emptiness_check` with `key_universe=None` answers
+  "predicate satisfiable" not "VSet empty in snapshot."
+**What survived:** De Morgan / double-negation / intersect-then-narrow
+all agree. Demo 4 (predicate-induced absence pinning a third value
+from open-V) is genuine reasoning closed-predicate cannot do.
+**Restatement:** A predicate-algebra interface over the SMT encoding
+gives strictly more expressive composition than Elle's predicate
+language, at no encoding-cost overhead. The underlying solving is
+still Z3, equivalent to E13's existing encoder.
+
+### H17 — E13's serial-order encoding admits DELETE-before-INSERT permutations cross-tx, a soundness gap relative to PG row-state semantics
+**Status:** OPEN — surfaced by Team A R1 on 2026-05-02 as a side-finding
+of the H11 demo.
+**Evidence (`RED_TEAM_H11_FAMILY.md`):** in a 4-tx wrinkle variant of
+the H11 demo, E13 returns strict-ser PASS via a serial-order model
+where T2 (deleter of key K) precedes T1 (inserter of key K). cp
+correctly REJECTS at SER with `G-single-item`. No global constraint in
+`check_si`/`check_ser`/`check_strict_ser` forces `pos[inserter] <
+pos[deleter]` for the same key. The round-5/6 PG-UPDATE-no-op fix
+addressed *intra-tx* and *cross-tx W-D-W effect chains*, but not
+*cross-tx INSERT/DELETE ordering*.
+**Test:** add the constraint `pos[inserter] < pos[deleter]` for every
+matched (inserter, deleter) pair on the same key. Re-run boundary corpus
+and lattice property test. Confirm regression case (the wrinkle variant
+from R1) flips to UNSAT at SER and strict-SER.
+**Severity:** soundness gap against PG. Practical impact analogous to
+the round-5/6 W-D-W class — surfaceable from synthetic observations and
+potentially from the schedule-driven harness if a skeleton has both an
+INSERT and a DELETE of the same key in different txs.
 
 ### H16 — Model counting (#SMT) over the SMT formula yields a practical isolation-uncertainty measure
-**Status:** OPEN — closest to PLAN.md's E9. Substrate exists; we just
-never asked Z3 the counting question.
-**Test:** ApproxMC over E13's encoding; report `(k legal, n total)` per
-isolation level on a small corpus.
+**Status:** PARTIALLY SUPPORTED, projection-choice rhetoric WEAKENED, ApproxMC bridge OVERTURNED (2026-05-02, Team B round 1).
+**Evidence:** `src/jepsen_smt/counting.py` rebuilds SI/SER/strict-SER
+constraints + counts via blocking-clause enumeration. Six boundary cases
+in `H16_COUNTING_DEMO.md`. Two cases distinguish what L-legality flattens:
+S2-shape DELETE (SI=3/6 vs SER=1/6) and INSERT-DELETE-INSERT-NULL
+(SI=24/24 vs SER=12/24).
+**Red-team verdict:** WEAKENS+OVERTURNS (`RED_TEAM_H16_COUNTING.md`):
+- **Mechanical correctness SUPPORTS**: independent brute-force
+  enumeration agrees with E13's blocking-clause SER count on all six.
+- **Projection choice WEAKENS claim 4**: swapping SI's projection from
+  rank-of-commit to joint event-rank changes headline numbers
+  dramatically (24→73 on IDIN, 3→9 on S2-shape, 2→6 on read-only).
+  Same denominator N! only fits the rank projection. The "design call"
+  framing was rhetoric for a load-bearing choice.
+- **ApproxMC bridge OVERTURNED**: false-positive on UNSAT
+  (`membership-phantom (eq)`: returns `count=1, consistent=True` where
+  blocking-clause says 0). Off by 120× on an N=5 free-permutation case;
+  off ~14× on IDIN SI. Should be removed from headline output.
+- **SI=24/24 reflects real structure**: stress-tested with N=4 read-from
+  chains; SI counter correctly returns 1/24 for chains forcing unique
+  commit-order. The 24/24 means snapshot-times are genuinely unconstrained.
+**Restatement:** "Mechanical SER permutation-counting under the
+rank-of-commit projection works and distinguishes information that
+binary L-legality flattens. Calling it an 'isolation uncertainty
+measure' is overpromising; it's an observation-ambiguity-under-
+projection count."
 
 ## Hypotheses retired (overturned or made obsolete)
 
@@ -275,3 +379,29 @@ Smallest scope.
   E1 lands.
 - Orchestrator updates register after each cycle; decides next move
   per team independently.
+
+### Round 1 outcome (2026-05-02)
+
+All four E1 + R1 cycles complete; outputs merged onto main; status of
+each hypothesis updated above. Net effect: every team's claim survived
+in some form, three of four were materially weakened or partially
+overturned, and one new soundness gap (H17) surfaced.
+
+Per-team Round 2 disposition:
+- **Team A** — ablation: land H17 fix (DELETE-before-INSERT cross-tx
+  ordering constraint) + boundary case + restate H11 as predicate-
+  coverage advance.
+- **Team B** — ablation: drop ApproxMC bridge from `counting.py`,
+  document projection choice explicitly, add property test that SER
+  count agrees with brute-force on a small corpus, find one
+  operationally-meaningful question whose answer materially depends
+  on the count.
+- **Team C** — ablation: fix `forced_value` soundness bug (A1), remove
+  dead `Snapshot.initial_zero` (A2), make `complete=True` over
+  `key_universe=None` raise rather than degrade silently (A3); add
+  cross-validation property test against `check_si`. Defer "true open-K
+  narrowing via ForAll" and "full Aphyr `mod` predicate" as out-of-scope
+  for this team's near-term arc.
+- **Team D** — ablation: fix docstring drift on `[:mod m t]` (F1), add
+  audit cases for F3/F5 robustness probes, optionally add a small
+  fuzzer-driven differential against the bridge.
