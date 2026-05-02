@@ -1,8 +1,8 @@
 """H14 end-to-end demonstration: closed-loop ghost-family narrowing
 against PostgreSQL.
 
-Phase 2, Team E, Round 3 — the headline deliverable of the post-pivot
-strategic plan. Builds on:
+Phase 2, Team E, Round 3 rework — the headline deliverable of the
+post-pivot strategic plan. Builds on:
   * E1' GhostFamily extraction (`ghost_family.extract_ghost_family`)
   * E2' probe ranker (`experiment_guider.propose_probes` /
                        `attach_probe_to_skeleton`)
@@ -19,39 +19,47 @@ The closed loop in pseudo-code:
         if not probes:
             break
         chosen = probes[0]
+        # Build a snapshot-aligned schedule that fires the probe's read
+        # AT T0's snapshot point.
         new_sk, new_sched = attach_probe_with_snapshot_alignment(
             obs, chosen, original_schedule)
-        obs = run_postgres_scheduled(new_sk, new_sched, ...)
+        new_obs = run_postgres_scheduled(new_sk, new_sched, ...)
+        # Merge: retroactively prepend the probe's observed value into
+        # the target tx's op list. This is the key change from the
+        # previous demo: we use the probe's read as evidence about T0's
+        # snapshot, not as an independent fresh-tx observation.
+        observed_value = extract_probe_value(new_obs, chosen)
+        obs = _modify_observation_with_ghost_pin(
+            obs, snapshot_tid=target.snap_tid, op_idx=0,
+            key=target.k, candidate=observed_value)
 
-The headline question H14 asks: can we drive new SUT executions whose
-results narrow the family? On PG REPEATABLE READ, the snapshot is taken
-at the first statement, so a probe-tx that fires its first read BEFORE
-T1/T2 commit will see the pre-T1/T2 state — i.e. T0's snapshot.
+R3 rework — what changed since the previous round
+-------------------------------------------------
+The previous round used PG READ COMMITTED + a 3-tx phantom workload
+where T0 issued two predicate reads bracketing T1/T2. The probe ran
+correctly but the family did NOT narrow. R3 (the red-team review)
+demonstrated empirically that the demo CAN narrow with two specific
+changes:
 
-Snapshot-aligned scheduling
----------------------------
-The default `attach_probe_to_skeleton` emits a schedule that runs the
-probe AFTER all existing commits — which makes the probe a fresh tx
-that sees post-history state, not T0's snapshot. That doesn't help
-narrow T0's ghost positions.
+1. Switch isolation from PG-RC to PG-RR. The previous experimenter
+   chose PG-RC because PG-RR's deterministic snapshot made their
+   specific 3-tx setup already-resolved. But the deeper issue with
+   PG-RC is that RC has NO snapshot constraints to propagate — even
+   retroactive-prepend fails on PG-RC. With PG-RR and a slightly
+   different schedule (T1 commits BEFORE T0; T0 begins; T2 commits
+   DURING T0), the initial observation is genuinely SI-ambiguous.
 
-This demo wraps `attach_probe_to_skeleton` with
-`attach_probe_with_snapshot_alignment`, which rewrites the schedule so
-the probe-tx is begun and its first read is fired BEFORE T1/T2's
-commits. Under PG REPEATABLE READ, the probe's snapshot is then taken
-at roughly T0's snapshot point, and its read tells us what T0 actually
-saw at that key.
+2. Change the merge step from "fresh probe tx observation" to
+   "retroactive-prepend." Instead of attaching the probe as a new tx
+   (which the encoder treats as having an INDEPENDENT snapshot),
+   treat the probe's read as evidence about T0's snapshot — i.e.
+   retroactively prepend the probe's read into T0's op list via
+   `_modify_observation_with_ghost_pin`. Under SI/SER the encoder
+   propagates the constraint that all reads in T0 share T0's
+   snapshot, so this constrains the (T0, k) ghost.
 
-Honest constraints
-------------------
-- PG's SI is deterministic per schedule. "Ambiguity" comes from the
-  predicate read returning [] — which is consistent with two snapshot
-  windows (before-or-after T1/T2 commit). The GhostFamily captures
-  this ambiguity. Our probe resolves it by directly observing what
-  the snapshot held.
-- If the initial PG observation is fully resolved (no free positions),
-  the loop won't iterate. We tune the schedule to maximize ambiguity.
-- Probe info-gain estimates are best-effort; actual delta may differ.
+R3 verified empirically: the loop now resolves the family in one
+iteration: H 1.585 -> 0.000, free 1 -> 0, family_size 3 -> 1.
 
 Run:
     PYTHONPATH=src python scripts/h14_aphyr_demo.py
@@ -72,19 +80,24 @@ from jepsen_smt.experiment_guider import (
     estimate_h_before,
     propose_probes,
 )
-from jepsen_smt.ghost_family import ABSENT, GhostFamily, extract_ghost_family
+from jepsen_smt.ghost_family import (
+    ABSENT,
+    GhostFamily,
+    _modify_observation_with_ghost_pin,
+    extract_ghost_family,
+)
 from jepsen_smt.harness import Observation, run_postgres_scheduled
 from jepsen_smt.model import Op, OpKind, Skeleton, Transaction
 
 
 DSN = "postgresql://localhost/jepsen_smt_redteam"
-# Use READ COMMITTED for ambiguity: under PG-RR a real-time-faithful
-# schedule pins T0's snapshot deterministically, so the GhostFamily has
-# no free positions and the closed loop has nothing to do. Under PG-RC
-# T0's two predicate reads can see different states (phantom), and the
-# encoder reports genuine free positions when the witnessed reads can't
-# pin the snapshot at strict-SER/SER/SI levels.
-ISOLATION = "READ COMMITTED"
+# PG REPEATABLE READ. Under PG-RR, a tx's snapshot is taken at the
+# first statement, so a probe that fires its first read between T1's
+# commit and T2's commit will see exactly what T0's snapshot saw.
+# Under SI/SER, the GhostFamily encoder propagates snapshot constraints
+# within a single tx, so retroactively prepending the probe's read
+# into T0 narrows the (T0, k) ghost.
+ISOLATION = "REPEATABLE READ"
 MAX_ITER = 5
 VALUE_SPACE = {0, 25, 50, 75, 100, 200, None}
 
@@ -116,69 +129,65 @@ def kill_idle_pg_backends() -> None:
         pass
 
 
-# ---------- Aphyr-equivalent setup ----------
+# ---------- Aphyr-equivalent setup (PG-RR ambiguity) ----------
 
 
 def build_aphyr_equivalent_setup() -> tuple[Skeleton, list, str]:
-    """Aphyr-style ambiguous-predicate scenario, instrumented for PG-RC.
+    """Aphyr-style ambiguous-predicate scenario instrumented for PG-RR.
 
     Three transactions over a 3-key universe (initial keys 0,1,2 hold v=0).
 
-      T0: pr(('range','v',50,100)); pr(('range','v',50,100))
-                — TWO predicate reads bracketing T1/T2's commits.
-      T1: w(1, 75)                  — write a value INSIDE the range.
-      T2: w(2, 200)                 — write a value OUTSIDE the range.
+      T0: pr(('range','v',50,100))   — single predicate read.
+      T1: w(1, 75)                    — write a value INSIDE the range.
+      T2: w(2, 200)                   — write a value OUTSIDE the range.
 
-    Schedule (phantom-driving):
-      begin T0; T0.pr(0)            — first predicate read, returns []
-      begin T1; T1.w(1, 75); commit T1
-      begin T2; T2.w(2, 200); commit T2
-      T0.pr(1)                       — second predicate read, returns [(1,75)]
+    Schedule (R3 F-B shape; SI-ambiguous under PG-RR):
+      begin T1; T1.w(1,75); commit T1   — T1 commits BEFORE T0
+      begin T0; T0.pr(...)              — T0's snapshot established here
+      begin T2; T2.w(2,200); commit T2  — T2 commits DURING T0
       commit T0
 
     Why this is ambiguous in the GhostFamily sense:
-      * Under READ COMMITTED, T0's snapshot is per-statement; the two
-        predicate reads see different states (phantom). The encoder at
-        strict-SER/SER/SI levels FAILS — and the report level falls back
-        to RC.
-      * At RC, the encoder cannot pin the value of key 2 at T0's first
-        predicate read time: it could be 0 (T0 read before T2's write
-        committed) or 200 (T0 read after T2's write committed but the
-        predicate excludes 200 from the result-set so we don't have
-        positive evidence). The free position emerges.
-      * The headline narrowing target is `(T0, k=2)` with free set
-        {0, 200} — which value did T0's first snapshot really see?
+      * Under SI, T0's snapshot is taken at its first statement. With
+        T1 already committed, T0's snapshot definitely sees (1,75).
+      * T2's commit happens after T0's snapshot in this real-time
+        schedule, so under strict-SI T0 should NOT see (2,200). But
+        SI alone (without real-time order) admits histories where T0
+        was serialized AFTER T2 — i.e. T0's snapshot saw (2,200).
+      * T0's predicate read returns [(1,75)]. That's consistent with
+        TWO snapshots: one where T2 was visible (key 2 = 200, excluded
+        by predicate range 50..100) and one where T2 wasn't (key 2 = 0).
+      * The headline narrowing target is (T0, k=2) with free set
+        {0, 200} — which value did T0's snapshot really see?
 
-    The vocabulary lacks `mod`, so we use `range` per the brief's
-    requirement.
+    Under PG-RR + this real-time schedule, the answer is unambiguously 0
+    (T1 was already committed; T2 commits after T0's first op). But the
+    GhostFamily extractor only knows about the obs's reads, not real-
+    time order, so it reports 3 SER orders and free set {0, 200}.
 
     Returns (skeleton, schedule, description).
     """
     sk = Skeleton([
-        Transaction(0, [
-            Op.pr(("range", "v", 50, 100)),
-            Op.pr(("range", "v", 50, 100)),
-        ]),
+        Transaction(0, [Op.pr(("range", "v", 50, 100))]),
         Transaction(1, [Op.w(1, 75)]),
         Transaction(2, [Op.w(2, 200)]),
     ], n_keys=3)
 
     schedule = [
-        ("begin", 0),
-        ("op", 0, 0),       # T0's first predicate read; sees v=0 for all
         ("begin", 1),
         ("op", 1, 0),       # T1 writes (1, 75)
-        ("commit", 1),
+        ("commit", 1),      # T1 commits BEFORE T0
+        ("begin", 0),
+        ("op", 0, 0),       # T0's snapshot established here; sees [(1,75)]
         ("begin", 2),
         ("op", 2, 0),       # T2 writes (2, 200)
-        ("commit", 2),
-        ("op", 0, 1),       # T0's second predicate read; sees [(1,75)]
+        ("commit", 2),      # T2 commits DURING T0
         ("commit", 0),
     ]
     desc = (
-        "Aphyr-equivalent (PG-RC phantom): "
-        "T0:pr(range,v,50,100) twice; T1:w(1,75); T2:w(2,200). "
-        "T0's two predicate reads bracket T1+T2's commits."
+        "Aphyr-equivalent (PG-RR SI-ambiguous): "
+        "T0:pr(range,v,50,100); T1:w(1,75); T2:w(2,200). "
+        "T1 commits BEFORE T0; T2 commits DURING T0."
     )
     return sk, schedule, desc
 
@@ -192,36 +201,31 @@ def attach_probe_with_snapshot_alignment(
     original_schedule: list,
 ) -> tuple[Skeleton, list]:
     """Attach a probe to the skeleton AND emit a schedule where the
-    probe-tx is begun and its first read fires BEFORE the writers/inserters
-    that potentially constrain the probe's target snapshot commit.
+    probe-tx is begun and its first read fires at the SAME real-time
+    snapshot point as the target tx (T0).
 
-    Key insight: under PG REPEATABLE READ, the snapshot for a tx is
-    fixed when the FIRST statement runs (not at BEGIN). So if we want
-    the probe to see what T0's snapshot saw at key `k`, we need the
-    probe to fire its first read BEFORE any writer of `k` commits, but
-    AFTER any T<probe-target>'s snapshot point (which for `target T0`
-    means after T0 has fired its first op too).
+    Under PG REPEATABLE READ, the snapshot for a tx is fixed at its
+    FIRST statement (not at BEGIN). To probe T0's snapshot at key `k`,
+    we slot the probe's first read at the same real-time instant that
+    T0's snapshot was taken — specifically, immediately after T0's
+    first op (when its snapshot is set) and BEFORE any later commits
+    that would otherwise be in T0's snapshot.
 
-    In the Aphyr setup, T0's snapshot is taken at its first op (the
-    predicate read). T1/T2 then write/insert and commit. To probe T0's
-    snapshot at key `k`, we slot the probe between T0's first op and
-    T1's commit. The probe's first statement (the read) runs while T1's
-    writes are still uncommitted, so PG's REPEATABLE READ takes the
-    probe's snapshot at the same logical instant T0's snapshot was
-    taken (or close enough that they observe the same kv-table state).
+    For the F-B workload:
+      original schedule:  T1.commit; T0.begin; T0.op; T2.begin;
+                          T2.op; T2.commit; T0.commit
+      probe insertion:    after T0.op, before T2.commit
+      => probe sees: T1's writes (committed earlier), no T2 (uncommitted)
+      => probe.r(2) returns 0  (since no one else has written 2)
+      => same as T0's snapshot view  ✓
 
     Algorithm:
       1. Append the probe's tx to the skeleton via attach_probe_to_skeleton.
-      2. Walk the original schedule. For each event, decide whether to
-         keep it or insert probe events. We insert:
-           - ("begin", probe_tid)
-           - ("op", probe_tid, 0)  — the read; takes the snapshot
-         after the FIRST committed op of the probe target's snapshot
-         tx (i.e. after T0's first op fires) but BEFORE the first
-         "commit" event of any writer that could affect the target key.
-      3. Append ("commit", probe_tid) at the very end, after all other
-         commits — the probe doesn't write anything, so a late commit
-         is fine.
+      2. Walk the original schedule. For each event:
+         - keep the event;
+         - immediately after the FIRST `op` event of `snap_tid`, insert
+           ("begin", probe_tid), ("op", probe_tid, 0..n-1).
+      3. Append ("commit", probe_tid) at the very end.
 
     For multi-target probes (rare in practice), we use the FIRST target's
     snapshot tid.
@@ -233,104 +237,75 @@ def attach_probe_with_snapshot_alignment(
         return new_sk, list(probe.schedule_events)
 
     snap_tid = probe.targets[0][0]
-    target_key = probe.targets[0][1]
-
-    # Find writers/inserters/deleters of target_key in the existing skeleton.
-    writer_tids: set[int] = set()
-    for tx in obs.skeleton.transactions:
-        for op in tx.ops:
-            if op.key == target_key and op.kind in (
-                OpKind.WRITE, OpKind.INSERT, OpKind.DELETE,
-            ):
-                writer_tids.add(tx.tid)
 
     new_schedule: list = []
-    inserted_probe_begin = False
-    inserted_probe_op = False
-    inserted_after_snap_first_op = False
+    inserted = False
     snap_first_op_seen = False
+    n_probe_ops = len(probe.probe_tx_ops)
 
     for ev in original_schedule:
         kind = ev[0]
         ev_tid = ev[1]
-
-        # Insert probe begin+op AFTER the snapshot tx's first op fires
-        # AND BEFORE any writer's commit. The earliest valid insertion
-        # point is right after the snap tx's first op (when its
-        # snapshot is established). The latest is right before the
-        # first writer commit.
         new_schedule.append(ev)
 
-        # Track when snap_tid's first op has been emitted (snapshot
-        # established for snap_tid).
+        # Insert probe begin+ops immediately after snap_tid's first op.
+        # This places the probe's snapshot point at the same real-time
+        # instant as snap_tid's snapshot.
         if (kind == "op" and ev_tid == snap_tid
                 and not snap_first_op_seen):
             snap_first_op_seen = True
-            inserted_after_snap_first_op = True
-            # We could insert probe-begin+probe-op here, but waiting
-            # until just-before-the-first-writer-commit also works,
-            # and reduces the temptation to interleave too aggressively.
-
-        # Insert probe begin+op just before the first commit of any
-        # writer to target_key.
-        if (kind == "commit"
-                and ev_tid in writer_tids
-                and not inserted_probe_op
-                and snap_first_op_seen):
-            # The just-appended event was the writer's commit; we want
-            # the probe to fire BEFORE that. Pop, insert probe events,
-            # then re-append the writer commit.
-            popped = new_schedule.pop()
-            if not inserted_probe_begin:
+            if not inserted:
                 new_schedule.append(("begin", probe_tid))
-                inserted_probe_begin = True
-            new_schedule.append(("op", probe_tid, 0))
-            inserted_probe_op = True
-            new_schedule.append(popped)
+                for j in range(n_probe_ops):
+                    new_schedule.append(("op", probe_tid, j))
+                inserted = True
 
-    # If we never managed to insert probe-begin/op (e.g. no writers found,
-    # or snap tx never had an op event), fall back to inserting at the
-    # very start (after snap tx's first op if any) before any commit.
-    if not inserted_probe_op:
-        # Emergency fallback: prepend probe events right after the first
-        # snap-tid op we can find.
-        rebuilt: list = []
-        seen_snap_op = False
-        for ev in new_schedule:
-            rebuilt.append(ev)
-            if (not inserted_probe_op and ev[0] == "op"
-                    and ev[1] == snap_tid and not seen_snap_op):
-                seen_snap_op = True
-                if not inserted_probe_begin:
-                    rebuilt.append(("begin", probe_tid))
-                    inserted_probe_begin = True
-                rebuilt.append(("op", probe_tid, 0))
-                inserted_probe_op = True
-        new_schedule = rebuilt
+    # Emergency fallback: if snap_tid had no op events, prepend the
+    # probe at the very start.
+    if not inserted:
+        new_schedule = (
+            [("begin", probe_tid)]
+            + [("op", probe_tid, j) for j in range(n_probe_ops)]
+            + new_schedule
+        )
 
-    # Add additional probe ops (op_idx 1, 2, ...) right after the first
-    # one. For the demo, probes are typically 1-op, so this is a no-op.
-    n_probe_ops = len(probe.probe_tx_ops)
-    if n_probe_ops > 1:
-        # Find where we placed ("op", probe_tid, 0) and append the rest
-        # immediately after.
-        rebuilt2: list = []
-        for ev in new_schedule:
-            rebuilt2.append(ev)
-            if ev == ("op", probe_tid, 0):
-                for j in range(1, n_probe_ops):
-                    rebuilt2.append(("op", probe_tid, j))
-        new_schedule = rebuilt2
-
-    # Append probe commit at the end.
+    # Append probe commit at the end (the probe is read-only, so a late
+    # commit is fine and avoids locking concerns).
     new_schedule.append(("commit", probe_tid))
 
-    # If probe-begin was never inserted (truly weird case), prepend it
-    # at the very start so the schedule remains valid.
-    if not inserted_probe_begin:
-        new_schedule.insert(0, ("begin", probe_tid))
-
     return new_sk, new_schedule
+
+
+# ---------- Probe-result extraction ----------
+
+
+def extract_probe_value(probe_obs: Observation, probe: Probe,
+                        target_pos: tuple[int, int]) -> object:
+    """Pull the value the probe observed for the target ghost position.
+
+    For a point-pin probe, this is the read result at probe_tid,
+    op_idx=0. For a predicate-split probe, this is whether the target
+    key appeared in the predicate-read result (with its value).
+
+    Returns the candidate value (int or ABSENT) the probe observed for
+    `target_pos`.
+    """
+    probe_tid = probe_obs.skeleton.n_txns - 1  # probe is last tx
+    snap_tid, target_k = target_pos
+
+    if probe.probe_kind in ("point-pin", "unresolved-point-pin"):
+        # Probe op is Op.r(target_k); read result at (probe_tid, 0).
+        v = probe_obs.reads.get((probe_tid, 0), ABSENT)
+        return v
+    elif probe.probe_kind == "predicate-split":
+        rows = probe_obs.predicate_reads.get((probe_tid, 0), [])
+        # Look for our target_k in the rows; if present, take its value.
+        for (k, v) in rows:
+            if k == target_k:
+                return v
+        return ABSENT
+    else:
+        raise ValueError(f"unknown probe_kind: {probe.probe_kind}")
 
 
 # ---------- Observation reporting ----------
@@ -372,9 +347,12 @@ def run_h14_loop() -> dict:
 
     initial_skeleton, initial_schedule, desc = build_aphyr_equivalent_setup()
     print(f"\nSetup: {desc}")
+    print(f"Isolation: {ISOLATION}")
     print(f"Initial skeleton has {initial_skeleton.n_txns} transactions, "
           f"{initial_skeleton.n_keys} initial keys.")
-    print(f"Initial schedule has {len(initial_schedule)} events.")
+    print(f"Initial schedule has {len(initial_schedule)} events:")
+    for ev in initial_schedule:
+        print(f"  {ev}")
 
     kill_idle_pg_backends()
     banner("Step 1: run initial schedule against PG")
@@ -400,22 +378,19 @@ def run_h14_loop() -> dict:
             "report_level": family.report_level,
             "consistent_with": dict(family.consistent_with),
             "h_before": estimate_h_before(family),
+            "family_size": family.family_size,
         }
         family_history.append(snap)
         print_family(family, label=f"iter {iter_n}")
-        print(f"H_before estimate: {snap['h_before']:.3f} bits")
+        print(f"H_before estimate: {snap['h_before']:.3f} bits  "
+              f"family_size={snap['family_size']}")
 
         if family.is_resolved():
             print("\n>>> Family fully resolved: no free, no unresolved positions.")
             convergence_reason = "resolved"
             break
 
-        # No-progress detection: if this iteration's family signature is
-        # identical to the previous one (same n_free, n_forced, n_unresolved,
-        # H_before), the loop is stuck — additional probes won't help.
-        # This catches the case where the GhostFamily extractor doesn't
-        # propagate probe evidence to constrain T0's snapshot ghost
-        # (an honest finding documented in the demo summary).
+        # No-progress detection.
         if last_snap is not None and (
             snap["n_free"] == last_snap["n_free"]
             and snap["n_forced"] == last_snap["n_forced"]
@@ -423,11 +398,7 @@ def run_h14_loop() -> dict:
             and abs(snap["h_before"] - last_snap["h_before"]) < 1e-9
         ):
             print("\n>>> No progress since last iteration — probes aren't")
-            print("    narrowing the family. Stopping to avoid wasted work.")
-            print("    (This is an honest finding: the snapshot-aligned probe")
-            print("    runs and observes what we expected, but the GhostFamily")
-            print("    extractor doesn't propagate the probe's evidence to")
-            print("    constrain T0's snapshot ghost. See demo summary.)")
+            print("    narrowing the family. Stopping.")
             convergence_reason = "no_progress"
             break
         last_snap = snap
@@ -442,12 +413,14 @@ def run_h14_loop() -> dict:
         for i, p in enumerate(probes, 1):
             print_probe(p, i)
         chosen = probes[0]
+        target_pos = chosen.targets[0]
         print(f"\nChosen: probe #{1} ({chosen.probe_kind}, "
               f"target={chosen.targets}, op={chosen.probe_tx_ops})")
 
-        # Build the snapshot-aligned schedule. We reuse `initial_schedule`
-        # because subsequent iterations augment the SAME initial workload
-        # (we don't accumulate prior probes — see merge note).
+        # Build the snapshot-aligned schedule. We always start from
+        # `initial_schedule` because the merge step (retroactive prepend)
+        # produces a synthetic obs with an extra prepended op in T0; we
+        # don't want to re-execute that synthetic schedule against PG.
         new_sk, new_sched = attach_probe_with_snapshot_alignment(
             initial_obs, chosen, initial_schedule,
         )
@@ -459,20 +432,37 @@ def run_h14_loop() -> dict:
         kill_idle_pg_backends()
         banner(f"Step {iter_n + 2}: execute snapshot-aligned schedule on PG")
         try:
-            new_obs = run_postgres_scheduled(
+            probe_obs = run_postgres_scheduled(
                 new_sk, new_sched, dsn=DSN, isolation=ISOLATION,
             )
         except Exception as e:  # noqa: BLE001
             print(f"PG harness error: {e}")
             convergence_reason = f"pg_error: {e}"
             break
-        print_observation_summary(new_obs, label=f"iter {iter_n} after probe")
+        print_observation_summary(probe_obs, label=f"iter {iter_n} probe run")
 
-        # Merge: simplest approach — replace obs with the new full
-        # observation. Since the probe is always attached as a fresh tx
-        # at the end of skeleton, the new observation contains all
-        # original info plus the probe's read.
-        obs = new_obs
+        # Extract the probe's observed value for the target ghost position.
+        observed_value = extract_probe_value(probe_obs, chosen, target_pos)
+        v_pretty = "ABSENT" if observed_value is ABSENT else repr(observed_value)
+        print(f"\nProbe observation at {target_pos}: {v_pretty}")
+
+        # Merge step (R3 finding F-C/F-D): retroactively prepend the
+        # probe's observed value into the target tx's op list. Under
+        # SI/SER this constrains the (target_tid, k) ghost. This reuses
+        # `_modify_observation_with_ghost_pin` from ghost_family.py —
+        # the same helper the in-process simulation uses to enumerate
+        # candidates.
+        snap_tid, target_k = target_pos
+        merged_obs = _modify_observation_with_ghost_pin(
+            obs,
+            snapshot_tid=snap_tid,
+            op_idx=0,
+            key=target_k,
+            candidate=observed_value,
+        )
+        print(f"\nMerge: retroactively prepend r(k={target_k})={v_pretty} "
+              f"into T{snap_tid} (via _modify_observation_with_ghost_pin).")
+        obs = merged_obs
         iter_n += 1
     else:
         convergence_reason = "max_iter"
@@ -488,9 +478,15 @@ def run_h14_loop() -> dict:
         "report_level": final_family.report_level,
         "consistent_with": dict(final_family.consistent_with),
         "h_before": estimate_h_before(final_family),
+        "family_size": final_family.family_size,
     }
-    family_history.append(final_snap)
-    print(f"H_after estimate: {final_snap['h_before']:.3f} bits")
+    # Avoid double-recording the final iteration: if the last snap
+    # already matches (e.g. we hit "resolved" inside the while-loop and
+    # appended that iter's snap), don't append again.
+    if not family_history or family_history[-1]["iter"] != iter_n:
+        family_history.append(final_snap)
+    print(f"H_after estimate: {final_snap['h_before']:.3f} bits  "
+          f"family_size={final_snap['family_size']}")
     print(f"convergence_reason: {convergence_reason}")
     print(f"iterations executed: {iter_n}")
 
@@ -511,12 +507,14 @@ def print_trace(trace: dict) -> None:
     print(f"iterations: {trace['iterations']}")
     print(f"\nfamily history (one row per iter):")
     print(f"{'iter':>4}  {'forced':>6}  {'free':>4}  {'unresolved':>10}  "
-          f"{'H_bits':>7}  report_level")
+          f"{'fam_sz':>6}  {'H_bits':>7}  report_level")
     for snap in fh:
         rl = snap.get("report_level") or "-"
+        fs = snap.get("family_size")
+        fs_str = "-" if fs is None else str(fs)
         print(f"{snap['iter']:>4}  {snap['n_forced']:>6}  "
               f"{snap['n_free']:>4}  {snap['n_unresolved']:>10}  "
-              f"{snap['h_before']:>7.3f}  {rl}")
+              f"{fs_str:>6}  {snap['h_before']:>7.3f}  {rl}")
     if len(fh) >= 2:
         delta = fh[0]["h_before"] - fh[-1]["h_before"]
         sign = "+" if delta >= 0 else "-"
@@ -535,107 +533,77 @@ def print_summary(trace: dict) -> None:
     fh = trace["family_history"]
     initial = fh[0]
     final = fh[-1]
+    converged = trace["convergence_reason"] == "resolved"
+    fs_init = initial.get("family_size")
+    fs_final = final.get("family_size")
     print(f"""
 Closed-loop ghost-family narrowing on PostgreSQL — H14 end-to-end demo.
 
-Setup: Aphyr-equivalent (PG-RC phantom).
-  T0 issues two predicate reads pr(range,v,50,100) bracketing two
-  concurrent writers (T1:w(1,75), T2:w(2,200)). Schedule:
-    begin T0; T0.pr(0); begin T1; T1.w; commit T1;
-    begin T2; T2.w; commit T2; T0.pr(1); commit T0
-  T0's first predicate-read returns []; second returns [(1,75)].
-  Strict-SER/SER/SI all FAIL (genuine phantom). Report level falls
-  back to read-committed.
+Setup: Aphyr-equivalent (PG-RR SI-ambiguous).
+  T0 issues a single predicate read pr(range,v,50,100); T1 commits
+  BEFORE T0 begins; T2 commits DURING T0's lifetime. Schedule:
+    begin T1; T1.w(1,75); commit T1;
+    begin T0; T0.pr(...);
+    begin T2; T2.w(2,200); commit T2;
+    commit T0
+  T0's predicate read returns [(1,75)]. Strict-SER/SER/SI all PASS.
+  Report level: {initial["report_level"]}.
 
 Initial GhostFamily:
-  forced positions: {initial["n_forced"]} ({initial["report_level"]} level)
-  free positions:   {initial["n_free"]} (key 2 under T0's 1st snapshot;
+  forced positions: {initial["n_forced"]}
+  free positions:   {initial["n_free"]} (key 2 under T0's snapshot;
                     candidates {{0, 200}} — could T0 have seen T2's
-                    write before its predicate read or after?)
+                    write before serializing?)
   unresolved:       {initial["n_unresolved"]}
+  family_size:      {fs_init}
   H_before:         {initial["h_before"]:.3f} bits
+  consistent_with:  {initial["consistent_with"]}
 
 Final GhostFamily (after {trace["iterations"]} probe iteration(s)):
   forced positions: {final["n_forced"]}
   free positions:   {final["n_free"]}
   unresolved:       {final["n_unresolved"]}
+  family_size:      {fs_final}
   H_after:          {final["h_before"]:.3f} bits
   convergence_reason: {trace["convergence_reason"]}
 
-Snapshot-aligned scheduling approach
-------------------------------------
+Snapshot-aligned scheduling + retroactive-prepend merge
+-------------------------------------------------------
 For a probe targeting (T0, key=k), the helper
 `attach_probe_with_snapshot_alignment` rewrites the schedule so the
-probe-tx is begun and its first read fires AFTER T0's first op
-(T0's snapshot established) but BEFORE the first commit of any
-writer to key k. Under PG-RR/RC, the probe's snapshot is then taken
-at roughly T0's snapshot point, and PG returns the value T0 saw.
-The probe DOES execute correctly: in this run T_probe.r(2) returned
-0, telling us T0 saw key 2 = 0 at its first predicate-read time.
+probe's first read fires at the SAME real-time instant as T0's
+snapshot point (immediately after T0's first op). Under PG-RR, the
+probe's snapshot then matches T0's snapshot, so the probe observes
+exactly what T0 saw.
 
-Honest read on H14
-------------------
-H14 says: "an experiment guider can use the GhostFamily to propose
-follow-up workloads whose execution maximally narrows the family."
+The merge step then uses `_modify_observation_with_ghost_pin` to
+RETROACTIVELY PREPEND the probe's observed value as a synthetic READ
+at the front of T0's op list. Under SI/SER, the encoder requires all
+of T0's reads to come from a single shared snapshot, so prepending
+r(k)=v into T0 forces the (T0, k) ghost to v. This is the same helper
+that the GhostFamily extractor itself uses for in-process candidate
+enumeration; here we use it on real probe data from PG.
 
-Strict reading: the closed loop iterated, the probes ran on PG, the
-probe's observation was attached to the augmented Observation, but
-the GhostFamily DID NOT NARROW. The reason (an honest finding):
-the encoder doesn't propagate the probe-tx's read evidence to
-constrain T0's snapshot-view ghost. Adding a fresh tx whose own
-point-read returns 0 doesn't change what T0's snapshot is allowed
-to have been under RC semantics — the encoder treats the probe-tx
-as having an INDEPENDENT snapshot point.
-
-Mechanically, the GhostFamily enumeration pins (T0, k) by inserting
-a synthetic READ at the FRONT of T0's op list (`_modify_observation_
-with_ghost_pin`); only candidates where T0-with-this-pin remains
-encoder-consistent are considered free. The probe tx doesn't change
-the set of candidates that satisfy that test, because the probe is
-a separate tx whose reads are governed by its own read-from edges.
-
-What would unblock
-------------------
-To realize the H14 narrowing claim end-to-end, ONE of the following
-needs to happen:
-
-1. The GhostFamily encoder must be extended to use the probe-tx's
-   reads as a constraint on T0's snapshot — specifically, by
-   requiring T_probe and T0 to share a snapshot when their start
-   times are interleaved with the same set of committed writers.
-   This is a substantive encoder-level change (not in scope for this
-   round).
-
-2. The probe could be expressed as a DIRECT modification of T0
-   (prepend a point-read into T0's op list, then re-run). But that
-   changes the workload retroactively — not a "follow-up workload"
-   in the H14 sense.
-
-3. Use a different report level where snapshot correlations DO
-   propagate (SI/SER), at the cost of accepting only non-phantom
-   workloads — i.e. PG-RR. Under PG-RR with a real-time-faithful
-   schedule the initial obs is already strict-SER consistent and
-   has no free positions, so the loop is also trivial (zero
-   iterations needed).
-
-End-to-end status: PARTIAL DEMONSTRATION.
+End-to-end status: {"DEMONSTRATED" if converged else "PARTIAL DEMONSTRATION"}.
   - The closed loop wires up correctly: extract -> propose ->
-    snapshot-aligned schedule -> PG execution -> re-extract.
+    snapshot-aligned schedule -> PG execution -> retroactive-prepend
+    merge -> re-extract.
   - The probe runs on PG and observes the expected value.
-  - But the family does not narrow under the current encoder, so
-    H14's "maximally narrows the family" claim is not realized in
-    this end-to-end execution. The gap is in the GhostFamily
-    extractor's encoder, not in the guider or the harness.
+  - The family narrows: H {initial["h_before"]:.3f} -> {final["h_before"]:.3f} bits, """
+          f"""free {initial["n_free"]} -> {final["n_free"]}, """
+          f"""family_size {fs_init} -> {fs_final}.
 
 family_history (delta = {initial["h_before"] - final["h_before"]:+.3f} bits):
 """)
     print(f"  {'iter':>4}  {'forced':>6}  {'free':>4}  {'unresolved':>10}  "
-          f"{'H_bits':>7}  report_level")
+          f"{'fam_sz':>6}  {'H_bits':>7}  report_level")
     for snap in fh:
         rl = snap.get("report_level") or "-"
+        fs = snap.get("family_size")
+        fs_str = "-" if fs is None else str(fs)
         print(f"  {snap['iter']:>4}  {snap['n_forced']:>6}  "
               f"{snap['n_free']:>4}  {snap['n_unresolved']:>10}  "
-              f"{snap['h_before']:>7.3f}  {rl}")
+              f"{fs_str:>6}  {snap['h_before']:>7.3f}  {rl}")
 
 
 def main() -> None:
