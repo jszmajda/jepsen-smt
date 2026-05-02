@@ -235,6 +235,22 @@ that emerged in flight (any Hn+1) added.
 
 PushNotification on completion. Halt — no further wakeup.
 
+## Scribe touchpoints
+
+The Explainer Agent (`scripts/explainer-prompt.md`) updates `STATUS.md` at
+each phase boundary, in addition to the final Phase 3 entry:
+
+- **After Phase 1 closes**: scribe entry on substrate hardening — "we
+  found and closed two soundness gaps in the encoder before building the
+  experiment-guider."
+- **After Phase 2 closes**: scribe entry on the guider build — "the loop
+  is wired up and the demo ran (or didn't)."
+- **In Phase 3**: scribe writes the final journal entry covering the
+  three-phase arc.
+
+These run in the background after orchestrator integration completes for
+each phase, parallel to the next phase's dispatch.
+
 ## Convergence rules
 
 - **CLOSED**: latest R verdict is SUPPORTS_CLAIM with no new substantive
