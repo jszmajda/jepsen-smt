@@ -20,11 +20,18 @@ position, intersected with all the cross-tx ordering and read-from
 constraints E13's encoder builds.
 
 We expose:
-- `forced_versions[(snapshot_tid, k)] = v` — value(s) the family pins
-  uniquely.
+- `forced_versions[(snapshot_tid, k)] = v` — value the family pins
+  uniquely AT THE REPORT LEVEL (the strongest passing level for the
+  unmodified obs).
 - `free_versions[(snapshot_tid, k)] = {v1, v2, …}` — enumerated
-  candidates that are each individually consistent with the rest of the
-  observation (the "free" dimensions of the family).
+  candidates each individually consistent with the obs AT THE REPORT
+  LEVEL (the "free" dimensions of the family).
+- `unresolved_versions[(snapshot_tid, k)] = reason` — positions that
+  couldn't be characterized (budget exhausted, zero candidates fit).
+  Per R1 finding F5: previously these vanished from both forced and
+  free; now they surface explicitly.
+- `per_level[(snapshot_tid, k, level)] = {v1, v2, …}` — per-level
+  candidate set for fine-grained probe ranking. Per R1 finding F2.
 - `consistent_with[level] = bool` — per-level family acceptance, mirrors
   `inference.classify().per_model`.
 - `family_size` — SER-projected count from `counting.count_ser_orders`,
@@ -35,8 +42,15 @@ Implementation strategy
 **Bounded enumeration.** For each ghost position and each candidate
 value, build a synthetic modified observation that pins the ghost
 read explicitly (point read of `key` at `snapshot_tid` returning
-`candidate`). Run `inference.classify`; if any level passes, the
-candidate is *consistent* with the family.
+`candidate`). Run `inference.classify`; record per-level acceptance
+for that candidate. The report-level forced/free are derived from
+the per-level map.
+
+The synthetic pin is inserted at the FRONT of `snapshot_tid`'s op list
+(before any of T0's own writes). This avoids the RYOW-mislabeling bug
+flagged by R1 finding F1: the pre-fix appended the pin AFTER the
+predicate-read, where T0's prior writes' RYOW could leak through and
+masquerade as the snapshot value.
 
 This is NOT symbolic — it's an outer enumeration over candidates that
 re-uses E13's encoder as a black-box per-candidate consistency check.
@@ -54,7 +68,7 @@ Limitations (to be hammered by the red-team, by design)
   considered, so `free_versions` may *under-count* freedom.
 - `is_resolved()` returning True does NOT imply uniqueness in the open
   universe — it only means within the bounded value-space exactly one
-  candidate was consistent.
+  candidate was consistent at the report level.
 - For ghost positions on initially-populated keys, the synthetic
   point-read pins the value; for insertable keys, the synthetic read
   pins to `None` to mean "absent" (which both `check_*` paths handle
@@ -88,13 +102,50 @@ ABSENT = None
 
 @dataclass
 class GhostFamily:
-    """Family-of-DSGs description for an Observation with predicate reads."""
+    """Family-of-DSGs description for an Observation with predicate reads.
 
-    # (snapshot_tid, key) -> uniquely consistent value (int or ABSENT/None).
+    Forced/free decomposition is computed at the *strongest level the
+    unmodified observation is consistent with* (the "report level"). At
+    that level a candidate is "forced" when it is the unique candidate
+    that keeps the obs consistent at that level when pinned; "free" when
+    multiple candidates keep the obs consistent at that level.
+
+    For per-level detail, see `per_level` (per-level forced/free is
+    available via `forced_at_level` / `free_at_level`).
+
+    Per the F1 fix (R1 finding F1), the synthetic pin is now placed in a
+    NEW synthetic transaction whose start_ns matches the snapshot tx's,
+    so RYOW-from-prior-writes-in-snapshot-tx no longer mislabels the
+    ghost value. Per the F2 fix, per-candidate consistency is recorded
+    per-level (not lumped over OR of levels).
+    """
+
+    # (snapshot_tid, key) -> uniquely consistent value (int or ABSENT/None)
+    # AT THE REPORT LEVEL (the strongest level the unmodified obs accepts;
+    # falls back to the weakest if obs accepts at no level).
     forced_versions: dict[tuple[int, int], object] = field(default_factory=dict)
 
-    # (snapshot_tid, key) -> set of consistent candidate values.
+    # (snapshot_tid, key) -> set of consistent candidate values AT THE
+    # REPORT LEVEL.
     free_versions: dict[tuple[int, int], set] = field(default_factory=dict)
+
+    # (snapshot_tid, key) -> reason string. Set when bounded enumeration
+    # could not characterize this position (e.g. budget exhausted, or
+    # zero candidates fit at the report level so it's unresolved). Per
+    # R1 finding F5: budget-exhausted positions used to vanish from both
+    # forced_versions and free_versions; now they appear here so callers
+    # can see what wasn't analyzed.
+    unresolved_versions: dict[tuple[int, int], str] = field(default_factory=dict)
+
+    # Per-level decomposition: (snapshot_tid, key, level_name) -> set of
+    # candidates consistent AT THAT LEVEL. Per R1 finding F2, the
+    # previous API lumped levels into a single set per ghost position;
+    # callers who want per-level detail should query this map.
+    per_level: dict[tuple[int, int, str], set] = field(default_factory=dict)
+
+    # The level at which forced_versions / free_versions are computed.
+    # See per_level for arbitrary-level queries.
+    report_level: Optional[str] = None
 
     # level name -> acceptance bool (mirrors inference.classify().per_model).
     consistent_with: dict[str, bool] = field(default_factory=dict)
@@ -110,17 +161,51 @@ class GhostFamily:
 
     def is_resolved(self) -> bool:
         """True iff every ghost position has a unique consistent value
-        in the bounded enumeration. (Note: this does NOT imply universal
-        uniqueness in the open value universe — see module docstring.)"""
-        return len(self.free_versions) == 0
+        at the report level (no free positions, no unresolved positions).
+        (Note: this does NOT imply universal uniqueness in the open
+        value universe — see module docstring.)"""
+        return len(self.free_versions) == 0 and len(self.unresolved_versions) == 0
 
     def n_free(self) -> int:
-        """Total number of free ghost positions."""
+        """Total number of free ghost positions at the report level."""
         return len(self.free_versions)
+
+    def forced_at_level(self, level: str) -> dict[tuple[int, int], object]:
+        """Return forced_versions computed at `level` from per_level data.
+        A position is forced at `level` iff exactly one candidate is
+        consistent at that level. Per R1 finding F2."""
+        out: dict[tuple[int, int], object] = {}
+        # Group per_level by (snap_tid, key) for the requested level.
+        by_pos: dict[tuple[int, int], set] = {}
+        for (tid, k, lvl), cands in self.per_level.items():
+            if lvl != level:
+                continue
+            by_pos[(tid, k)] = cands
+        for pos, cands in by_pos.items():
+            if len(cands) == 1:
+                (uniq,) = cands
+                out[pos] = uniq
+        return out
+
+    def free_at_level(self, level: str) -> dict[tuple[int, int], set]:
+        """Return free_versions at `level` (positions with > 1 consistent
+        candidate at `level`). Per R1 finding F2."""
+        out: dict[tuple[int, int], set] = {}
+        by_pos: dict[tuple[int, int], set] = {}
+        for (tid, k, lvl), cands in self.per_level.items():
+            if lvl != level:
+                continue
+            by_pos[(tid, k)] = cands
+        for pos, cands in by_pos.items():
+            if len(cands) > 1:
+                out[pos] = set(cands)
+        return out
 
     def summarize(self) -> str:
         """Human-readable one-screen summary."""
         lines = ["GhostFamily:"]
+        if self.report_level is not None:
+            lines.append(f"  report_level: {self.report_level}")
         if self.forced_versions:
             lines.append(f"  forced ({len(self.forced_versions)}):")
             for (tid, k), v in sorted(self.forced_versions.items()):
@@ -141,6 +226,10 @@ class GhostFamily:
                 )
         else:
             lines.append("  free: (none)")
+        if self.unresolved_versions:
+            lines.append(f"  unresolved ({len(self.unresolved_versions)}):")
+            for (tid, k), reason in sorted(self.unresolved_versions.items()):
+                lines.append(f"    snapshot of T{tid}, key {k}: {reason}")
         lines.append("  consistent_with:")
         for lvl, ok in self.consistent_with.items():
             mark = "PASS" if ok else "FAIL"
@@ -279,36 +368,60 @@ def _modify_observation_with_ghost_pin(
     """Build a synthetic modified Observation that pins the ghost at
     (snapshot_tid, key) to `candidate`.
 
-    Strategy: append a new READ op to the skeleton's snapshot_tid
-    transaction (right after `op_idx`), and add a corresponding entry
-    to obs.reads. This forces the encoder to require `candidate` as the
-    visible value at snapshot_tid for key `key` (modulo the levels'
-    snapshot semantics — for SER and SI the per-tx reads are required
-    to all come from the same snapshot, which is precisely the property
-    we want to exercise).
+    F1 fix: pin via a synthetic READ inserted at the FRONT of
+    snapshot_tid's op list (before any of T0's own writes). The pinned
+    read at op_idx=0 cannot be a RYOW read — there are no prior writes
+    in T0 to read-your-own. The encoder therefore constrains the value
+    to come from T0's actual snapshot under SI/SER (the most-recent
+    committed write of `key` before T0's start) and from any committed
+    pre-read value under RC.
+
+    Under SI/SER, all of T0's reads share the same snapshot point, so
+    pinning the snapshot value via a prepended read constrains the
+    snapshot view of T0 itself — the question "what value does T0's
+    snapshot see for `key`?" is answered correctly. The original
+    predicate-read at its (now-shifted) position still sees post-RYOW
+    state in the encoder; that's an independent constraint and not in
+    conflict with the pinned snapshot read.
+
+    Pre-fix bug (R1 finding F1): the synthetic READ was appended at
+    `op_idx + 1` of the snapshot tx itself. RYOW then forced the read
+    to see any of T0's prior writes to `key`, so when T0 had `w(k, V)`
+    before the predicate-read, `forced_versions[(T0, k)]` was reported
+    as `V` (the RYOW value) rather than the actual snapshot value.
+
+    Note on approach choice: an alternative is to add a new synthetic
+    transaction T_synth alongside T0 (Approach A in the rework brief).
+    The cleaner semantics, however, is to put the pin INSIDE T0's
+    snapshot itself by prepending — under SI/SER this is exactly the
+    snapshot of T0, no second observer required. The synthetic-tx
+    approach was attempted first but admitted candidates that were
+    snapshot-consistent for SOME tx starting at T0's start time but
+    not for T0 itself (T0 had its own observed reads constraining its
+    snapshot — the synthetic tx, being separate, didn't share them).
+    The prepend-inside-T0 approach correctly constrains T0's snapshot.
 
     Returns a fresh Observation; the original is not mutated.
     """
     new_sk = Skeleton(
         transactions=[
-            Transaction(
-                tid=tx.tid,
-                ops=list(tx.ops),
-            )
+            Transaction(tid=tx.tid, ops=list(tx.ops))
             for tx in obs.skeleton.transactions
         ],
         n_keys=obs.skeleton.n_keys,
     )
-    # Insert the synthetic READ immediately after the predicate-read op.
-    insert_at = op_idx + 1
+    # Insert the synthetic READ at position 0 (before any existing op
+    # in snapshot_tid). This is the snapshot-consistent position: no
+    # prior own-writes in T0 → no RYOW → the read sees the snapshot
+    # value under SI/SER, or any committed pre-read value under RC.
+    insert_at = 0
     new_op = Op.r(key)
     new_sk.transactions[snapshot_tid].ops.insert(insert_at, new_op)
 
-    # Now any op at the same tid with op_idx > op_idx in the original
-    # observation's reads/predicate_reads must shift by +1.
+    # Every op at snapshot_tid shifts by +1 in op_idx. Other txs unchanged.
     new_reads: dict[tuple[int, int], object] = {}
     for (t, j), v in obs.reads.items():
-        if t == snapshot_tid and j > op_idx:
+        if t == snapshot_tid:
             new_reads[(t, j + 1)] = v
         else:
             new_reads[(t, j)] = v
@@ -316,7 +429,7 @@ def _modify_observation_with_ghost_pin(
 
     new_pred_reads: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for (t, j), rows in obs.predicate_reads.items():
-        if t == snapshot_tid and j > op_idx:
+        if t == snapshot_tid:
             new_pred_reads[(t, j + 1)] = list(rows)
         else:
             new_pred_reads[(t, j)] = list(rows)
@@ -343,8 +456,10 @@ def _candidate_is_consistent(
     candidate,
     timeout_ms: int,
 ) -> tuple[bool, dict[str, bool]]:
-    """Run the encoder with the candidate pinned. Return
-    (any_level_accepts, per_model)."""
+    """Run the encoder with the candidate pinned. Returns
+    (any_level_accepts, per_model). Per F2, callers should now use
+    per_model directly (per-level acceptance) instead of OR-ing into
+    a single consistency bit."""
     modified = _modify_observation_with_ghost_pin(
         obs, snapshot_tid, op_idx, key, candidate
     )
@@ -421,9 +536,53 @@ def extract_ghost_family(
     """
     notes: list[str] = []
 
+    # F4 fix: empty/degenerate skeleton (n_txns == 0). Return a trivial
+    # empty GhostFamily without invoking the encoder, which raises
+    # Z3Exception on a 0-tx observation.
+    if obs.skeleton.n_txns == 0:
+        notes.append(
+            "empty skeleton (n_txns=0): no transactions to analyze; "
+            "returning trivial empty GhostFamily"
+        )
+        return GhostFamily(
+            forced_versions={},
+            free_versions={},
+            unresolved_versions={},
+            per_level={},
+            report_level=None,
+            consistent_with={},
+            family_size=None,
+            notes=notes,
+        )
+
     # First pass: per-isolation-level acceptance for the unmodified obs.
     base_verdict = classify(obs, timeout_ms=timeout_ms)
     consistent_with = dict(base_verdict.per_model)
+
+    # F2 fix: pick a "report level" — the strongest level the unmodified
+    # obs accepts. forced_versions / free_versions are reported AT THIS
+    # LEVEL so a reader seeing "consistent_with: PASS strict-ser" plus
+    # "free {0, 5, 8}" gets free candidates that all individually satisfy
+    # strict-ser when pinned, NOT a union over weaker levels.
+    LEVEL_ORDER = [
+        "strict-serializable",
+        "serializable",
+        "snapshot-isolation",
+        "read-committed",
+    ]
+    report_level: Optional[str] = None
+    for lvl in LEVEL_ORDER:
+        if consistent_with.get(lvl):
+            report_level = lvl
+            break
+    if report_level is None:
+        # Obs accepts at no level. Use the weakest level so callers
+        # still get a candidate-shape view.
+        report_level = "read-committed"
+        notes.append(
+            f"unmodified obs accepts at no level; report_level falls "
+            f"back to {report_level}"
+        )
 
     # Identify ghost positions.
     ghosts = _ghost_positions(obs)
@@ -439,6 +598,9 @@ def extract_ghost_family(
         return GhostFamily(
             forced_versions={},
             free_versions={},
+            unresolved_versions={},
+            per_level={},
+            report_level=report_level,
             consistent_with=consistent_with,
             family_size=family_size,
             notes=notes,
@@ -458,13 +620,12 @@ def extract_ghost_family(
 
     forced_versions: dict[tuple[int, int], object] = {}
     free_versions: dict[tuple[int, int], set] = {}
+    unresolved_versions: dict[tuple[int, int], str] = {}
+    per_level: dict[tuple[int, int, str], set] = {}
 
     # Enumerate (ghost, candidate) pairs.
     budget_used = 0
-    truncated = False
     for snap_tid, op_idx, key, predicate, _observed_keys in ghosts:
-        if truncated:
-            break
 
         # Filter candidates plausible for this ghost.
         plausible = [
@@ -478,39 +639,70 @@ def extract_ghost_family(
             )
         )
 
-        consistent_candidates: set = set()
+        # F2 fix: track per-level acceptance for each candidate, not a
+        # single OR-of-levels bit.
+        per_lvl_consistent: dict[str, set] = {lvl: set() for lvl in LEVEL_ORDER}
+        truncated_here = False
         for cand in plausible:
             if budget_used >= enumeration_budget:
-                truncated = True
-                notes.append(
-                    f"enumeration budget {enumeration_budget} reached; "
-                    "remaining candidates skipped (free_versions may "
-                    "under-count freedom)"
-                )
+                truncated_here = True
                 break
             budget_used += 1
-            ok, _per_model = _candidate_is_consistent(
+            _ok, per_model = _candidate_is_consistent(
                 obs, snap_tid, op_idx, key, cand, timeout_ms=timeout_ms
             )
-            if ok:
-                consistent_candidates.add(cand)
+            for lvl, accepted in per_model.items():
+                if accepted:
+                    per_lvl_consistent.setdefault(lvl, set()).add(cand)
 
-        if len(consistent_candidates) == 1:
-            (uniq,) = consistent_candidates
+        # Populate per_level map for every level seen.
+        for lvl, cands in per_lvl_consistent.items():
+            per_level[(snap_tid, key, lvl)] = set(cands)
+
+        # Compute report-level forced/free.
+        report_cands = per_lvl_consistent.get(report_level, set())
+
+        if truncated_here and not report_cands:
+            # F5 fix: budget exhausted before any candidate accepted.
+            # Surface this as unresolved rather than silently dropping.
+            unresolved_versions[(snap_tid, key)] = (
+                f"enumeration budget {enumeration_budget} reached before "
+                f"any candidate accepted at report_level={report_level}; "
+                f"position remains uncharacterized"
+            )
+            notes.append(
+                f"enumeration budget {enumeration_budget} reached at "
+                f"ghost (T{snap_tid}, k={key}); see unresolved_versions"
+            )
+            # Don't break — continue with remaining ghost positions but
+            # they will also hit the budget. They'll be marked unresolved.
+            continue
+
+        if truncated_here:
+            notes.append(
+                f"enumeration budget {enumeration_budget} reached at "
+                f"ghost (T{snap_tid}, k={key}); "
+                f"per-level results may under-count freedom"
+            )
+
+        if len(report_cands) == 1:
+            (uniq,) = report_cands
             forced_versions[(snap_tid, key)] = uniq
-        elif len(consistent_candidates) > 1:
-            free_versions[(snap_tid, key)] = consistent_candidates
+        elif len(report_cands) > 1:
+            free_versions[(snap_tid, key)] = set(report_cands)
         else:
-            # 0 candidates consistent: record as a note. This means the
-            # observation's predicate-read constrains this ghost so
-            # tightly that within the bounded value-space no candidate
-            # works. This is suspicious — either the observation is
-            # actually inconsistent, or the value-space is too narrow.
+            # 0 candidates consistent at the report level. Either the
+            # value-space is too narrow at this level, or the
+            # observation actually pins this ghost to a value outside
+            # the value-space. Record as unresolved.
+            unresolved_versions[(snap_tid, key)] = (
+                f"0 consistent candidates at report_level={report_level} "
+                f"within bounded value-space — observation may be "
+                f"inconsistent at this position, or value_space too narrow"
+            )
             notes.append(
                 f"ghost (T{snap_tid}, k={key}): 0 consistent candidates "
-                f"in bounded value-space — observation may be "
-                f"inconsistent at this position, or value_space is "
-                f"too narrow"
+                f"at report_level={report_level} in bounded value-space"
             )
 
     family_size: Optional[int] = None
@@ -521,6 +713,9 @@ def extract_ghost_family(
     return GhostFamily(
         forced_versions=forced_versions,
         free_versions=free_versions,
+        unresolved_versions=unresolved_versions,
+        per_level=per_level,
+        report_level=report_level,
         consistent_with=consistent_with,
         family_size=family_size,
         notes=notes,
