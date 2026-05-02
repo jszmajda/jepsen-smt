@@ -1,27 +1,46 @@
 """Experiment guider — probe ranker for narrowing a GhostFamily (H14a).
 
-Phase 2, Team E, Round 2. Builds on E1' `extract_ghost_family`. Given a
-`GhostFamily` plus the underlying `Observation`, propose a ranked list of
-follow-up probes that, if executed against the SUT, are expected to
-narrow the family the most.
+Phase 2, Team E, Round 2 (post-R2 rework). Builds on E1'
+`extract_ghost_family`. Given a `GhostFamily` plus the underlying
+`Observation`, propose a ranked list of follow-up probes that, if
+executed against the SUT, are expected to narrow the family.
 
 Concept
 -------
 Each ghost position `(snap_tid, k)` with `|free_versions| > 1` is a
 dimension of family freedom. A probe that resolves that dimension
-collapses the family by `log2(m)` bits, where `m` is the dimension's
-candidate count. We rank all candidate probes by an expected information
-gain estimate (Shannon entropy reduction under a uniformity assumption)
-and emit the top-K with `schedule_events` ready for `run_postgres_scheduled`.
+*could* collapse the family by `log2(m)` bits, where `m` is the
+dimension's candidate count. We rank all candidate probes by a
+**best-effort approximate** information-gain estimate (Shannon entropy
+reduction under independence + uniformity assumptions) and emit the
+top-K with `schedule_events` ready for `run_postgres_scheduled`.
+
+The estimate is NOT a lower bound. Under correlated ghost positions
+(when `family_size < product_pos(|free_versions[pos]|)`) the per-dim
+estimate `log2(m)` can OVERSHOOT the actual expected delta, because
+the family has fewer surviving combinations than independence implies.
+Conversely, under the simple "probe-after-all-commits" schedule that
+this module emits, a probe tx running as a fresh transaction at the
+end may resolve nothing about the snapshot view of T0 — so the
+estimate also overshoots actual delta in that direction. Treat the
+gain as an *approximate ranking signal*, not a guarantee.
+
+R2 rework note: the `attach_probe_to_skeleton` helper produces a
+schedule-faithful (skeleton, schedule) pair so callers don't trip
+on `IndexError` when invoking `run_postgres_scheduled` (R2 finding
+F-C).
 
 Probe types
 -----------
 1. **point-pin**: a synthesized point read of a free `(snap_tid, k)`
    position. Expected info gain ≈ `log2(|free_versions[(snap_tid, k)]|)`.
 2. **predicate-split**: a predicate read whose result set partitions the
-   largest free-set's candidates. Expected info gain ≈ 1 bit (half-split
-   heuristic). We emit a `('lt', 'v', X)` predicate centered on the
-   median of the free-set's numeric candidates.
+   largest free-set's candidates. Expected info gain ≈
+   `min(log2(|free|), log2(m_numeric+1))` bits (a predicate read can
+   return up to `m_numeric+1` distinct outcomes — `m` numeric values
+   plus ABSENT — capped by the all-info `log2(|free|)`). We emit a
+   `('lt', 'v', X)` predicate centered on the median of the free-set's
+   numeric candidates.
 3. **real-time-inject**: deferred to E3 — emitted as a stub when no
    point-pin / predicate-split is available, so the API surface is
    complete; not scored as info-gain-positive here.
@@ -71,12 +90,18 @@ class Probe:
             ("commit", tid)
             ("rollback", tid)
         The schedule names a fresh `tid` (one beyond the last existing
-        tid in the original observation's skeleton) for the probe tx;
-        the caller is responsible for plumbing the augmented skeleton +
-        new tx into the harness call. We also expose
-        `probe_skeleton_extension` for that — see below.
+        tid in the original observation's skeleton) for the probe tx.
+        Callers should NOT pass `(obs.skeleton, probe.schedule_events)`
+        directly to the harness — that raises `IndexError` because the
+        probe tid is out of range in `obs.skeleton.transactions`. Use
+        `attach_probe_to_skeleton(obs, probe)` to get a matched
+        `(skeleton, schedule)` pair (R2 finding F-C).
     expected_info_gain
-        Approximate entropy reduction in bits. Higher is better.
+        Best-effort approximate entropy reduction in bits. Higher is
+        better, but NOT a lower bound — under correlated ghost
+        positions or under the naive after-all-commits schedule the
+        actual delta can be less than this estimate. See module
+        docstring for R2 F-A/F-B framing.
     explanation
         Human-readable explanation of why this probe is being proposed.
     probe_kind
@@ -144,12 +169,17 @@ def _close_probe(events: list, probe_tid: int, n_probe_ops: int) -> list:
 
 
 def _h_before(family: GhostFamily) -> float:
-    """Family entropy estimate in bits (Shannon, uniform assumption)."""
+    """Family entropy estimate in bits (Shannon, uniform assumption).
+
+    Best-effort approximate estimate. When `family_size` is available
+    we use `log2(family_size)` directly. Otherwise we fall back to
+    `sum(log2(|free_versions[pos]|))` — i.e. the independence cap.
+    Per R2 finding F-A: per-dim independence is not a guarantee; the
+    estimate can over- or under-estimate when ghost positions are
+    correlated through SER ordering.
+    """
     if family.family_size is not None and family.family_size > 0:
         return math.log2(family.family_size)
-    # Fall back: sum of log2(|free_versions[pos]|) — independent
-    # dimensions. Not exact when ghost positions interact, but a
-    # serviceable cap.
     h = 0.0
     for cands in family.free_versions.values():
         if len(cands) > 1:
@@ -160,7 +190,16 @@ def _h_before(family: GhostFamily) -> float:
 def _point_pin_info_gain(family: GhostFamily, pos: tuple[int, int]) -> float:
     """Info gain estimate: a point-pin at position `pos` collapses
     `|free_versions[pos]|` candidates to 1. Under independence-of-
-    dimensions, that's `log2(m)` bits."""
+    dimensions, that's `log2(m)` bits.
+
+    This is a best-effort approximate estimate. Under correlated ghost
+    positions (when family_size < product(|free|) and correlation is
+    asymmetric), the actual expected delta can be strictly less than
+    `log2(m)` — i.e. the estimate can *overshoot*. R2 finding F-A
+    worked example: free positions both with m=2 but only 3 of 4
+    combinations SER-consistent gives expected delta ≈ 0.918 bits while
+    the per-dim estimate is 1.000 bits.
+    """
     m = len(family.free_versions.get(pos, set()))
     if m <= 1:
         return 0.0
@@ -169,14 +208,31 @@ def _point_pin_info_gain(family: GhostFamily, pos: tuple[int, int]) -> float:
 
 def _predicate_split_info_gain(family: GhostFamily,
                                pos: tuple[int, int]) -> float:
-    """Info gain estimate for a half-split predicate over the free set
-    at position `pos`. With m candidates, the best-case half-split
-    yields 1 bit; we return min(1.0, log2(m)) as a conservative
-    estimate."""
-    m = len(family.free_versions.get(pos, set()))
-    if m <= 1:
+    """Info gain estimate for a predicate read over the free set
+    at position `pos`. A predicate read on a single key with m numeric
+    candidates can return up to `m+1` distinct outcomes (m values plus
+    ABSENT), so the achievable info gain is up to `log2(m+1)` bits,
+    capped by the all-info bound `log2(|free|)`. R2 finding F-D
+    rework: the previous `min(1.0, log2(m))` cap systematically
+    under-ranked predicate reads. Still a best-effort approximate
+    estimate (callers shouldn't read it as a guarantee — see module
+    docstring).
+    """
+    free_size = len(family.free_versions.get(pos, set()))
+    if free_size <= 1:
         return 0.0
-    return min(1.0, math.log2(m))
+    # Numeric candidates that could distinguish themselves via a
+    # half-plane predicate; +1 for ABSENT outcome.
+    m_numeric = sum(
+        1 for c in family.free_versions[pos]
+        if c is not ABSENT and isinstance(c, int)
+    )
+    if m_numeric < 1:
+        # No predicate-based partition possible (only ABSENT in free).
+        return 0.0
+    achievable = math.log2(m_numeric + 1)
+    upper = math.log2(free_size)
+    return min(upper, achievable)
 
 
 # ---------- Probe builders ----------
@@ -254,7 +310,7 @@ def _build_predicate_split_probe(family: GhostFamily, obs: Observation,
         f"snapshot of T{snap_tid}, key {k}; "
         f"free candidates {{{', '.join(pretty)}}} split around v={median} "
         f"=> approx {gain:.2f} bits info gain "
-        f"(half-split heuristic)"
+        f"(approximate, capped at log2(|free|))"
     )
     return Probe(
         schedule_events=events,
@@ -263,6 +319,122 @@ def _build_predicate_split_probe(family: GhostFamily, obs: Observation,
         probe_kind="predicate-split",
         targets=[pos],
         probe_tx_ops=[probe_op],
+    )
+
+
+# ---------- Skeleton plumbing ----------
+
+
+def attach_probe_to_skeleton(
+    obs: Observation, probe: "Probe"
+) -> tuple[Skeleton, list]:
+    """Build a (skeleton, schedule) pair where the probe's transaction
+    is attached to the skeleton.
+
+    Returns
+    -------
+    new_skeleton
+        Copy of `obs.skeleton` with one extra `Transaction` appended;
+        its tid equals the original `obs.skeleton.n_txns`. The probe
+        ops are taken from `probe.probe_tx_ops`.
+    new_schedule
+        Copy of `probe.schedule_events`. The probe's `tid` references
+        in the schedule remain valid because the new tid matches
+        `obs.skeleton.n_txns`.
+
+    R2 finding F-C rework: previously, callers who fed
+    `probe.schedule_events` to `run_postgres_scheduled(obs.skeleton, …)`
+    got `IndexError` because the schedule references a `probe_tid =
+    obs.skeleton.n_txns` that was out of range in the original
+    skeleton's `transactions` list. Use this helper to produce a
+    matched (skeleton, schedule) pair.
+    """
+    probe_tid = obs.skeleton.n_txns
+    new_txns = [
+        Transaction(tid=tx.tid, ops=list(tx.ops))
+        for tx in obs.skeleton.transactions
+    ]
+    new_txns.append(
+        Transaction(tid=probe_tid, ops=list(probe.probe_tx_ops))
+    )
+    new_sk = Skeleton(transactions=new_txns, n_keys=obs.skeleton.n_keys)
+    new_schedule = list(probe.schedule_events)
+    return new_sk, new_schedule
+
+
+def attach_probe_observation(
+    obs: Observation, probe: "Probe", probe_read_results: dict
+) -> Observation:
+    """Build a synthetic Observation that *simulates* running the probe
+    against the SUT and merging the resulting reads.
+
+    This is the schedule-faithful in-process equivalent of running the
+    probe through `run_postgres_scheduled`: the probe is attached as a
+    NEW transaction (not as a synthetic prepended read on T0). The
+    augmented observation can then be fed to `extract_ghost_family` to
+    measure the actual narrowing the probe would yield.
+
+    R2 finding F-B rework: previously the demo's mock-execute used
+    `_modify_observation_with_ghost_pin`, which prepends a synthetic
+    READ at op_idx=0 of T0 — pinning T0's *snapshot view*. The emitted
+    schedule places the probe as a fresh tx after all commits, which
+    reads the *post-history value*, not T0's snapshot. The two
+    semantics are not equivalent. This helper aligns the mock-execute
+    with the schedule semantics.
+
+    Parameters
+    ----------
+    obs
+        Original observation.
+    probe
+        The probe whose effects we're simulating.
+    probe_read_results
+        Maps `(probe_tid, op_idx) -> value` (for point reads) or
+        `(probe_tid, op_idx) -> list[(k, v)]` (for predicate reads).
+        The caller computes the values that a fresh tx would observe
+        against the post-history SUT state.
+    """
+    new_sk, _schedule = attach_probe_to_skeleton(obs, probe)
+    probe_tid = obs.skeleton.n_txns
+    new_reads: dict[tuple[int, int], object] = dict(obs.reads)
+    new_pred_reads: dict[tuple[int, int], list] = {
+        k: list(v) for k, v in obs.predicate_reads.items()
+    }
+    for (tid, op_idx), val in probe_read_results.items():
+        if tid != probe_tid:
+            raise ValueError(
+                f"probe_read_results refers to tid {tid}; expected "
+                f"probe tid {probe_tid}"
+            )
+        if op_idx >= len(probe.probe_tx_ops):
+            raise ValueError(
+                f"probe_read_results op_idx {op_idx} out of range for "
+                f"probe with {len(probe.probe_tx_ops)} ops"
+            )
+        op = probe.probe_tx_ops[op_idx]
+        if op.kind.name == "READ":
+            new_reads[(tid, op_idx)] = val
+        elif op.kind.name == "PREDICATE_READ":
+            new_pred_reads[(tid, op_idx)] = list(val)
+        # Other op kinds (write/insert/delete) don't yield read results.
+    new_aborted = dict(obs.aborted)
+    new_aborted[probe_tid] = False
+    new_start_ns = dict(obs.start_ns)
+    new_commit_ns = dict(obs.commit_ns)
+    # Probe runs after all existing commits in our naive schedule.
+    last_commit = max(new_commit_ns.values()) if new_commit_ns else 0
+    new_start_ns[probe_tid] = last_commit + 1
+    new_commit_ns[probe_tid] = last_commit + 2
+    return Observation(
+        skeleton=new_sk,
+        reads=new_reads,
+        predicate_reads=new_pred_reads,
+        aborted=new_aborted,
+        final_state=dict(obs.final_state),
+        start_ns=new_start_ns,
+        commit_ns=new_commit_ns,
+        sut=obs.sut,
+        error=obs.error,
     )
 
 
