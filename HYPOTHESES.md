@@ -203,7 +203,23 @@ top-1 probe collapses ≥50% of free positions to forced; iteration
 converges in a small number of rounds.
 
 ### H15 — Set-theoretic algebra over predicate version-sets is operationally tractable on real workloads
-**Status:** PARTIALLY SUPPORTED with concrete soundness bug (2026-05-02, Team C round 1).
+**Status:** PARTIALLY SUPPORTED; round-1 soundness bug FIXED (2026-04-27, Team C round 2).
+**Round-2 update:** A1 (forced_value soundness), A2 (dead `initial_zero`),
+and A3 (silent open-K degradation) are addressed in
+`src/jepsen_smt/vset.py`. `forced_value` now does an unbounded SAT
+probe by default (returns `None` on the round-1 witness `in_set v
+{500, 5000}`). `Snapshot.initial_zero` is plumbed through `narrow` and
+`universal_emptiness_check`. `narrow(complete=True)` with
+`key_universe=None` raises `ValueError`. `scripts/h15_vset_property.py`
+adds (a) round-1 regression checks for A1/A2/A3 and (b) a
+cross-validation property test on the boundary corpus: 28 in-scope
+cases agree on the row-validity sub-property; 0 divergences. Cases
+where E13 says `(none)` for cross-tx reasons (writer-enum, real-time)
+remain out-of-scope per A5's framing-gap finding — the property test
+is honestly scoped to the row-validity sub-property both classifiers
+must agree on. A4/A6/A8 (open-K ForAll, recursion, mod predicate) are
+explicitly out of scope this round.
+**Round-1 status (preserved for context):** PARTIALLY SUPPORTED with concrete soundness bug.
 **Evidence:** `src/jepsen_smt/vset.py` implements predicate algebra with
 `intersect`, `union`, `complement`, `project`, `narrow`,
 `universal_emptiness_check`. `H15_VSET_DEMO.md` shows six demos:

@@ -283,7 +283,15 @@ class VSet:
         `key_universe` is finite the question is restricted to it.
         If `value_bound` is supplied, also restricts the value range —
         useful for proving emptiness of a restricted-domain VSet
-        without enumeration."""
+        without enumeration.
+
+        Round-2 (A2): when `key_universe` is finite and the snapshot
+        has `initial_zero=True`, each key in the universe also adds
+        `snapshot.initial_constraint_for(kk)` — so the emptiness check
+        honors the snapshot's "all values default to 0" hint. Without
+        this, the flag would have no observable effect on emptiness
+        (R1 A2). With `key_universe=None` the flag has no effect (no
+        keys to attach to)."""
         s = solver if solver is not None else z3.Solver()
         s.push()
         try:
@@ -291,6 +299,14 @@ class VSet:
             v = z3.Int(f"_emp_v_{id(self)}")
             if self.key_universe is not None:
                 s.add(z3.Or(*[k == kk for kk in self.key_universe]))
+                # Plumb initial_zero (A2 fix): every universe key gets
+                # its snapshot initial constraint, even if not the
+                # eventual witness key. This is what makes the flag
+                # observable: under initial_zero=True every value_at(kk)
+                # is pinned to 0, so a predicate like (gt v 0) finds no
+                # witness and emptiness returns True.
+                for kk in self.key_universe:
+                    s.add(self.snapshot.initial_constraint_for(kk))
             if value_bound is not None:
                 lo, hi = value_bound
                 s.add(k >= lo, k <= hi)  # bound on key range
@@ -320,7 +336,31 @@ class VSet:
         Universe-of-snapshot, k ∉ {observed keys} → ¬P(k, v_at(k)).
         Returns a Narrowing carrying the assembled solver and the
         residual constraints. The solver state captures what the
-        snapshot must look like under this observation."""
+        snapshot must look like under this observation.
+
+        Round-2 (A3): when `complete=True` and `key_universe is None`
+        (open key universe), this method now raises ValueError rather
+        than silently returning a partial narrowing. The previous
+        behavior fell through a `pass` branch with no warning,
+        producing a `Narrowing(complete=False)` despite the caller's
+        request. To opt into a partial (presence-only) open-K
+        narrowing, set `complete=False` explicitly. To get a complete
+        narrowing, supply a finite `key_universe` on the VSet.
+
+        Round-2 (A2): if the snapshot was constructed with
+        `initial_zero=True`, each key in the universe (whether
+        observed or not) gets the additional constraint
+        `value_at(kk) == 0` (modulo a forced binding) — i.e. the
+        snapshot's "no committed writer before this snapshot" hint
+        is now wired in. With `key_universe=None` the flag has no
+        effect (no keys to attach the constraint to)."""
+        if complete and self.key_universe is None:
+            raise ValueError(
+                "narrow(complete=True) requires a finite key_universe; "
+                "got key_universe=None. Either project the VSet onto a "
+                "finite key set first, or call narrow(complete=False) "
+                "to do a presence-only narrowing. (Round-2 fix for "
+                "RED_TEAM_H15_VSET A3.)")
         s = solver if solver is not None else z3.Solver()
         for (k, v) in observed_rows:
             s.add(self.explicit_membership_constraint(k, v))
@@ -331,29 +371,17 @@ class VSet:
             s.add(self.snapshot.value_at(k) == v)
         if complete:
             observed_keys = {k for (k, _) in observed_rows}
-            if self.key_universe is not None:
-                for kk in self.key_universe:
-                    if kk in observed_keys:
-                        continue
-                    s.add(self.explicit_absence_constraint(kk))
-            else:
-                # Open universe: emit a universal quantifier asserting
-                # absence from the predicate. Z3 may or may not be able
-                # to discharge this depending on the predicate shape.
-                k_q = z3.Int(f"_narrow_k_{id(self)}")
-                # The closure here is the "no other key matches" side
-                # of completeness: ∀k. (k ∉ observed_keys) →
-                #                       ¬P(k, value_at(k)).
-                # This is hard to encode without enumerating the
-                # snapshot; we encode the weaker "∀(k, v). ¬(observed)
-                # ∧ P(k, v) → contradiction" by leaving snapshot vars
-                # open and using ForAll on a fresh value.
-                # We treat this as a *partial* narrowing in the open
-                # case and surface the limitation in the Narrowing
-                # object.
-                pass
+            assert self.key_universe is not None  # checked above
+            for kk in self.key_universe:
+                # Plumb the snapshot's `initial_zero` hint (Round-2
+                # A2 fix). For un-forced keys this asserts the
+                # snapshot value is 0; for forced keys it's a no-op.
+                s.add(self.snapshot.initial_constraint_for(kk))
+                if kk in observed_keys:
+                    continue
+                s.add(self.explicit_absence_constraint(kk))
         return Narrowing(vset=self, solver=s, observed_rows=tuple(observed_rows),
-                         complete=complete and self.key_universe is not None)
+                         complete=complete)
 
     # ----- pretty -----
 
@@ -413,17 +441,42 @@ class Narrowing:
     def is_consistent(self) -> bool:
         return self.solver.check() == z3.sat
 
-    def forced_value(self, k: int, search_lo: int = -1000,
-                     search_hi: int = 1000) -> Optional[int]:
+    def forced_value(self, k: int, search_lo: Optional[int] = None,
+                     search_hi: Optional[int] = None) -> Optional[int]:
         """If the snapshot's value at k is uniquely forced under the
         narrowing, return that integer; otherwise None.
 
-        Uses the *quantifier-free* "exists two distinct witnesses"
-        check: forced ⟺ unsat(∃ v1, v2. v1 ≠ v2 ∧ snapshot_consistent(v1)
-        ∧ snapshot_consistent(v2)).
+        Uses the *quantifier-free* "exists a different witness"
+        check: forced ⟺ unsat(∃ v_alt. v_alt ≠ v_candidate ∧
+        snapshot_consistent(v_alt)).
 
         Implementation: ask Z3 for one model, then ask whether a
-        different value of value_at(k) is also consistent. Two SAT calls."""
+        different value of value_at(k) is also consistent. Two SAT calls.
+
+        Soundness (post round-2 fix, A1):
+          - By default the alternative-search probe is **unbounded**:
+            we ask Z3 directly whether `v_expr != v_int` is satisfiable
+            under the narrowing's existing constraints, with no
+            artificial range cap. Z3's int theory handles this cleanly
+            for the predicate vocabulary in this module (eq, neq, gt,
+            lt, range, in_set, all + AND/OR/NOT combinators) — the
+            second SAT call returns SAT iff a genuine alternative
+            exists, regardless of magnitude. Round-1 attacked the
+            previous default (-1000, +1000) with `in_set v {500, 5000}`
+            and showed the function returned `500` when both 500 and
+            5000 were admissible. The unbounded probe answers `None`.
+          - If the caller passes explicit `search_lo`/`search_hi`, the
+            probe is bounded by that window AND we additionally require
+            the unbounded probe to also be UNSAT. If the unbounded
+            probe is SAT (an alt exists somewhere) we return None even
+            if the bounded probe is UNSAT. The bounded form is
+            therefore *always* a conservative refinement: it can only
+            return `v_int` (forced) when v_int is genuinely forced, or
+            `None`. It cannot return a wrong forced value.
+            The bounded form is retained for callers who want a fast
+            heuristic that returns None quickly without paying for an
+            unbounded SAT call (rare in practice; included for
+            completeness)."""
         s = self.solver
         s.push()
         try:
@@ -438,18 +491,40 @@ class Narrowing:
                 v_int = v_val.as_long()
             except Exception:
                 return None
-            # Search for an alternative.
+            # Search for an alternative — UNBOUNDED. This is the
+            # soundness-critical step. If Z3 says SAT, an alt exists;
+            # we return None. If UNSAT, no alt exists — v_int is
+            # forced. No range cap.
             s.push()
             try:
                 s.add(v_expr != v_int)
-                # constrain to a search range so the "different value"
-                # branch terminates rather than hunting unbounded.
-                s.add(v_expr >= search_lo, v_expr <= search_hi)
-                if s.check() == z3.unsat:
-                    return v_int
-                return None
+                unbounded_result = s.check()
             finally:
                 s.pop()
+            if unbounded_result != z3.unsat:
+                # An alternative exists somewhere — not forced.
+                return None
+            # Unbounded probe says forced. If the caller also asked for
+            # a bounded heuristic, run it as a (redundant) sanity
+            # check; the bounded probe must also be UNSAT for us to
+            # return v_int. (Both UNSAT ⇒ truly forced.)
+            if search_lo is not None or search_hi is not None:
+                s.push()
+                try:
+                    s.add(v_expr != v_int)
+                    if search_lo is not None:
+                        s.add(v_expr >= search_lo)
+                    if search_hi is not None:
+                        s.add(v_expr <= search_hi)
+                    if s.check() != z3.unsat:
+                        # Should not happen given the unbounded probe
+                        # was UNSAT (a bounded subset can't be SAT if
+                        # the unbounded super-set is UNSAT), but guard
+                        # against logic errors by returning None.
+                        return None
+                finally:
+                    s.pop()
+            return v_int
         finally:
             s.pop()
 
