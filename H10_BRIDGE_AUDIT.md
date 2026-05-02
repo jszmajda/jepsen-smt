@@ -8,6 +8,34 @@ toward E13.
 probes all matched the bridge's output. The 2026-04-26 realtime-passing
 fix appears intact. No translation bugs found.
 
+**Round 2 update (2026-04-27).** R1's red-team review (`RED_TEAM_H10_BRIDGE.md`)
+flagged four robustness/doc issues (F1, F3, F4, F5). R2 disposition:
+- **F1 (doc drift, `[:mod m t]`):** docstring fixed in `classify.clj` —
+  `[:mod m t]` removed from the supported-predicates list and replaced
+  with an explicit note that cp accepts it natively but the bridge does
+  not translate it (so a future workload would see it routed to
+  `:elle-bridge/untranslatable`). Doc/code now consistent.
+- **F3 (silent-default to `[]`):** documented in the `cp-mops-for-tx`
+  docstring; bridge keeps the silent default (rejection is harness-side
+  responsibility, not bridge-side — `[]` is a legitimate observation).
+  Two new probes (`f3a-missing-pr-entry-consistent`,
+  `f3b-multi-missing` in `probe4.clj`) explicitly verify the default
+  produces verdicts indistinguishable from explicit-empty input.
+- **F5 (double-INSERT same key in same tx):** documented as bridge
+  passthrough; harness/skeleton layer is the correct place to reject
+  input shape. New probe `f5a-double-insert-same-key` verifies the
+  bridge's passthrough is faithful to cp (both return strict-ser, no
+  anomaly); new probe `f5b-double-insert-cross-tx` covers the
+  cross-tx variant for symmetry. Both match hand-coded baselines.
+- **F4 (`:multiple-writes-of-same-value` exception passthrough):** not
+  fixed in R2; punted to a future hardening pass since it requires
+  catching a Clojure exception class in subprocess output and the
+  exception only fires on long degenerate histories the project
+  doesn't currently emit. Documented as a known limitation.
+
+Original 12-case audit re-run after R2 changes: **12/12 still match.**
+F3/F5 probes (4 new): **4/4 match hand-coded baselines.**
+
 ## Method
 
 For each curated case I produced two independent verdicts:
@@ -126,6 +154,9 @@ H10 explicitly excludes.
   baselines for the 12 cases.
 - `scripts/h10_bridge_audit/probes.clj`, `probe2.clj`, `probe3.clj` —
   12 adversarial probes targeting specific translation paths.
+- `scripts/h10_bridge_audit/probe4.clj` — Round 2 robustness probes
+  for F3 (missing-pr-entry default) and F5 (double-INSERT same key).
+  4 probes; 4/4 match hand-coded baselines.
 - `scripts/h10_bridge_audit/compare.py` — diff bridge vs hand
   verdicts, including anomaly types.
 - `scripts/h10_bridge_audit/{bridge,handcrafted,probes,probes2,probes3}_*.json` —
