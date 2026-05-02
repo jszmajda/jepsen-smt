@@ -141,31 +141,24 @@ existing SMT encoding is, accidentally, a symbolic family representation.
 The pivot is to expose the family as the system's primary output, not its
 inhabitedness.
 
-### H11 — For predicate-bearing histories, the relevant object is the family-of-DSGs implied by candidate invisible-version assignments, not a single DSG
-**Status:** PARTIALLY SUPPORTED, claim 4 OVERTURNED (2026-05-02, Team A round 1).
-**Evidence:** `H11_FAMILY_DEMO.md` builds a 3-tx history where two distinct
-invisible-version assignments yield DSGs with different cycle structure
-(one cyclic at SER, one acyclic). E13's encoding admits both as members
-of the same family. A-forced and B-anchored variants are externally
-distinguishable from the ambiguous case.
-**Red-team verdict:** WEAKENS_CLAIM (`RED_TEAM_H11_FAMILY.md`).
-- Claim 1 (DSGs structurally distinct) survives.
-- Claim 2 (E13 admits both) survives — but the family is *3* members
-  not 2; experimenter missed the `T2 < T0 < T1` schedule.
-- Claim 3 (A-forced and B-anchored externally distinguishable) survives.
-- **Claim 4 (operational utility over cp) OVERTURNED.** Re-encoding the
-  demo with `('eq', 'v', 50)` instead of `('lt', 'v', 100)` shows cp
-  matches E13 on all three demo cases. The H11 demo is operationally a
-  *predicate-translator gap* demo, not a *family-power* demo. With
-  cp-translatable predicates, cp does everything E13 does.
-- **Reversal: cp is STRICTER than E13 on a 4-tx wrinkle variant.**
-  Constructed case where E13 says strict-ser PASS via a
-  `T2 < T0 < T1 < T3` model (DELETE-before-INSERT) but cp REJECTS at
-  SER with `G-single-item`. E13's family is over-permissive, admits
-  physically-implausible serial orders cp correctly excludes.
-**Restatement:** H11 is a *predicate-coverage* advance over cp (handles
-`lt`/`range`/etc.), not a *family-power* advance.
-**Spawned new finding:** see H17 below.
+### H11 — Predicate-coverage advance: E13 handles open-universe predicates (`lt`, `range`, `neq`, etc.) that cp's translator returns `unsupported` for
+**Status:** RESTATED 2026-05-02 (Team A round 2). Original family-power
+framing OVERTURNED in round 1 (`RED_TEAM_H11_FAMILY.md`); the demo
+held up only as a predicate-coverage example.
+**Evidence:**
+- For cp-translatable predicates (e.g. `eq`), cp matches E13 on every
+  demo case (ambiguous / A-forced / B-anchored). No family-power gap.
+- For cp-untranslatable predicates (`lt`, `range`, `neq`, …), cp returns
+  `unsupported`; E13 returns a verdict. This is the H4 result, restated
+  under the H11 demo lens.
+**What does NOT hold (per round-1 red-team):**
+- The "family-of-DSGs is a richer object than cp's per-anomaly inspection"
+  claim. With cp-translatable predicates, cp gives identical verdicts.
+- The original demo's "two-member family" framing — Z3 enumeration found
+  three satisfying serial orders, including a `T2 < T0 < T1`
+  DELETE-before-INSERT schedule that cp correctly excludes. Closed in
+  round 2 by the H17 fix.
+**See also:** H17 (the soundness gap surfaced by this round, now fixed).
 
 ### H12 — E13 can produce a first-class GhostFamily output: forced versions, free versions, and per-isolation-level family acceptance
 **Status:** OPEN — substrate exists, output API doesn't. Implementing
@@ -225,24 +218,34 @@ language, at no encoding-cost overhead. The underlying solving is
 still Z3, equivalent to E13's existing encoder.
 
 ### H17 — E13's serial-order encoding admits DELETE-before-INSERT permutations cross-tx, a soundness gap relative to PG row-state semantics
-**Status:** OPEN — surfaced by Team A R1 on 2026-05-02 as a side-finding
-of the H11 demo.
+**Status:** SUPPORTED + FIXED (2026-05-02, Team A round 2).
 **Evidence (`RED_TEAM_H11_FAMILY.md`):** in a 4-tx wrinkle variant of
 the H11 demo, E13 returns strict-ser PASS via a serial-order model
 where T2 (deleter of key K) precedes T1 (inserter of key K). cp
 correctly REJECTS at SER with `G-single-item`. No global constraint in
-`check_si`/`check_ser`/`check_strict_ser` forces `pos[inserter] <
+`check_si`/`check_ser`/`check_strict_ser` forced `pos[inserter] <
 pos[deleter]` for the same key. The round-5/6 PG-UPDATE-no-op fix
 addressed *intra-tx* and *cross-tx W-D-W effect chains*, but not
 *cross-tx INSERT/DELETE ordering*.
-**Test:** add the constraint `pos[inserter] < pos[deleter]` for every
-matched (inserter, deleter) pair on the same key. Re-run boundary corpus
-and lattice property test. Confirm regression case (the wrinkle variant
-from R1) flips to UNSAT at SER and strict-SER.
-**Severity:** soundness gap against PG. Practical impact analogous to
-the round-5/6 W-D-W class — surfaceable from synthetic observations and
-potentially from the schedule-driven harness if a skeleton has both an
-INSERT and a DELETE of the same key in different txs.
+**Fix (`src/jepsen_smt/inference.py:_insert_delete_pairs`):** for every
+cross-tx (inserter, deleter) pair on the same key, all three encoders
+add `commit[inserter] < commit[deleter]` (SI) or `pos[inserter] <
+pos[deleter]` (SER, strict-SER). Intra-tx INSERT-then-DELETE chains
+remain handled by `_tx_effective_state` (round 5/6) and are not
+re-emitted as constraints.
+**Verification:**
+- Boundary corpus: 48/48 pass post-fix (case 18 expected updated from
+  strict-ser to ser to reflect the fix; new case 48 = the wrinkle
+  regression, now correctly classifies as RC-only).
+- Lattice property test: 5000 cases × 5 seeds, 0 inversions.
+- H11 family demo: all three cases (ambiguous strict-ser, A-forced
+  fail-ser, B-anchored strict-ser) preserve their advertised verdicts.
+**Cost:** case 18 ("delete-then-insert-cross-tx") drops from strict-ser
+to ser. Real-time T0 < T1 conflicts with the new pos[T1] < pos[T0]
+constraint, so strict-SER must reorder; SER still admits via T1 < T2 < T0.
+This is an honest tightening — under PG's strongest interpretation
+(SSI with predicate locks), an inserter must precede any deleter of
+the same key, and case 18's strict-ser claim was over-permissive.
 
 ### H16 — Model counting (#SMT) over the SMT formula yields a practical isolation-uncertainty measure
 **Status:** PARTIALLY SUPPORTED, projection-choice rhetoric WEAKENED, ApproxMC bridge OVERTURNED (2026-05-02, Team B round 1).

@@ -209,12 +209,18 @@ CASES.append(case("insert-then-point-read-cross-tx", "strict-serializable", sk,
 
 # 18. delete-then-insert chain, cross-tx: T0 deletes key 0; T1 inserts
 #     (0, 99); T2 reads key 0 = 99. Tests writer-enum across DELETE+INSERT.
+#     Per H17 fix (RED_TEAM_H11_FAMILY): inserter must precede deleter
+#     for the same key cross-tx, so the SER order must be T1 < T2 < T0
+#     (T0's DELETE is a no-op against T1's already-deleted row in this
+#     reordering). Real-time T0 < T1 < T2 conflicts with the constraint,
+#     so strict-SER drops out; SER still passes via the reorder. cp
+#     gives the same SER verdict by the same reasoning.
 sk = Skeleton([
     Transaction(0, [Op.delete(0)]),
     Transaction(1, [Op.insert(0, 99)]),
     Transaction(2, [Op.r(0)]),
 ], n_keys=1)
-CASES.append(case("delete-then-insert-cross-tx", "strict-serializable", sk,
+CASES.append(case("delete-then-insert-cross-tx", "serializable", sk,
                   point_reads={(2, 0): 99}))
 
 # 19. DELETE removes a key from a predicate result-set, cross-tx: T0
@@ -558,6 +564,29 @@ CASES.append(case("cross-tx OOR INSERT missing from pred (real-time)",
                   "serializable", sk,
                   pred_reads={(1, 0): []},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 48. H17 wrinkle regression (RED_TEAM_H11_FAMILY Mutation 4). Pre-fix
+#     E13 returned strict-ser PASS via the model T2 < T0 < T1 < T3 —
+#     the DELETE-before-INSERT escape. cp correctly rejected at SER
+#     with G-single-item. Post-fix the inserter-before-deleter
+#     constraint forces pos[T1] < pos[T2], which combined with T0 < T1
+#     (T1 reads-from T0, point_read (1,1)=1) and T2 < T0 (anti-dep
+#     from T2's r(0)=0 against T0's w(0,1)) yields a cycle. Both SER
+#     and strict-SER now reject. Since this case lacks observable
+#     evidence anchoring B-style "key 1 inserted-then-deleted before
+#     T0's snapshot" — T0's pred-read returning [] is consistent with
+#     the unborn branch — RC may still accept under the SI-encoder's
+#     unborn explanation; we expect read-committed as the strongest.
+sk = Skeleton([
+    Transaction(0, [Op.pr(('eq', 'v', 50)), Op.w(0, 1)]),
+    Transaction(1, [Op.insert(1, 50), Op.r(0)]),
+    Transaction(2, [Op.delete(1), Op.r(0)]),
+    Transaction(3, [Op.r(1)]),
+], n_keys=1)
+CASES.append(case("H17 wrinkle (DELETE-before-INSERT cross-tx forbidden)",
+                  "read-committed", sk,
+                  pred_reads={(0, 0): []},
+                  point_reads={(1, 1): 1, (2, 1): 0, (3, 0): 50}))
 
 
 def normalize(s):
