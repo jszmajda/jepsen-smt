@@ -32,6 +32,14 @@ Mutation demos this catches (R2 RED_TEAM):
   - Adding a `mod` arm to translate-predicate without listing it in
     the docstring — caught (code-only mention).
 
+Dispatch-idiom coverage (R3 follow-up — RED_TEAM_H10_BRIDGE_R3.md MD):
+  R3 review noted that the regex previously matched only
+  `(= (first pred-json) "NAME")`. An arm dispatched via
+  `(= (nth pred-json 0) "NAME")` or `(= (get pred-json 0) "NAME")`
+  is semantically equivalent and would have evaded detection. The
+  regex is now broadened to all three forms. A self-test under
+  `__main__ test` covers each idiom.
+
 Mutation this does NOT catch (out of scope; needs probe-level coverage):
   - A `mod` arm with swapped/wrong semantics that *is* mentioned in
     the docstring. Use a translation-result probe for that class.
@@ -100,19 +108,31 @@ def _docstring_predicate_names(block: str) -> set[str]:
 
 
 def _cond_arm_predicate_names(block: str) -> set[str]:
-    """Names matched by `(first pred-json)` arms inside the cond.
+    """Names matched by index-0 lookups on pred-json inside the cond.
 
-    Looks for both:
+    Recognized dispatch idioms (all semantically equivalent):
       (= (first pred-json) "NAME")
-      (and (= (first pred-json) "NAME") ...)
+      (= (nth pred-json 0) "NAME")
+      (= (get pred-json 0) "NAME")
+
+    Each may appear bare or wrapped in `(and ...)`. R3 review
+    (RED_TEAM_H10_BRIDGE_R3.md MD) flagged that an arm using the
+    `nth`/`get` form would evade the previous `first`-only regex; the
+    broadened pattern below closes that gap.
     """
     names: set[str] = set()
-    # `(= (first pred-json) "NAME")` — match the literal between
-    # `(first pred-json)` and the next quoted string on the same or
-    # following line.
-    for sub in re.finditer(
-        r'\(=\s+\(first\s+pred-json\)\s+"([^"]+)"', block
-    ):
+    # Three dispatch idioms; the pattern matches the head form
+    # `(= (<idiom>) "NAME")`. We allow any internal whitespace to be
+    # tolerant of formatting.
+    pattern = (
+        r'\(=\s+'
+        r'\((?:'
+        r'first\s+pred-json'
+        r'|(?:nth|get)\s+pred-json\s+0'
+        r')\)'
+        r'\s+"([^"]+)"'
+    )
+    for sub in re.finditer(pattern, block):
         names.add(sub.group(1))
     return names
 
@@ -150,7 +170,56 @@ def lint(path: Path = CLASSIFY_CLJ) -> tuple[bool, list[str]]:
     return ok, messages
 
 
+def _selftest() -> int:
+    """Regression test for `_cond_arm_predicate_names`.
+
+    Verifies all three dispatch idioms are recognized
+    (RED_TEAM_H10_BRIDGE_R3.md MD evasion path) and that unrelated
+    text is not falsely matched.
+    """
+    cases: list[tuple[str, set[str]]] = [
+        # Bare `first` form — original idiom.
+        ('(= (first pred-json) "all")', {"all"}),
+        # Bare `nth` form — R3 evasion path.
+        ('(= (nth pred-json 0) "lt")', {"lt"}),
+        # Bare `get` form.
+        ('(= (get pred-json 0) "gt")', {"gt"}),
+        # Inside an `(and ...)` wrapper.
+        ('(and (= (first pred-json) "eq") (number? (nth pred-json 2)))',
+         {"eq"}),
+        # Multiple arms in one block.
+        (
+            '(cond\n'
+            '  (= (first pred-json) "all") :a\n'
+            '  (= (nth pred-json 0) "eq") :b\n'
+            '  (= (get pred-json 0) "range") :c)',
+            {"all", "eq", "range"},
+        ),
+        # Unrelated equality on non-pred-json — must not match.
+        ('(= (first other-list) "all")', set()),
+        # Wrong index into pred-json — must not match.
+        ('(= (nth pred-json 1) "all")', set()),
+    ]
+    failures: list[str] = []
+    for src, expected in cases:
+        got = _cond_arm_predicate_names(src)
+        if got != expected:
+            failures.append(
+                f"  src={src!r}\n    expected={sorted(expected)} "
+                f"got={sorted(got)}"
+            )
+    if failures:
+        print("SELFTEST FAILED:", file=sys.stderr)
+        for f in failures:
+            print(f, file=sys.stderr)
+        return 1
+    print(f"SELFTEST OK: {len(cases)} cases passed.")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
+        return _selftest()
     ok, messages = lint()
     for m in messages:
         print(m, file=sys.stdout if ok else sys.stderr)

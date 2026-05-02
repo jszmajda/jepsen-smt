@@ -68,19 +68,33 @@ def observation_to_history_json(
     Top-level: predicate_reads — a flat {f"{tid}/{op_idx}": [(k, v), ...]}
     so the closed-predicate path can locate result sets by op location.
 
-    F3 validation (R3, see RED_TEAM_H10_BRIDGE_R2.md):
+    F3 validation (R3, see RED_TEAM_H10_BRIDGE_R2.md;
+    R4 aborted-tx exemption, see RED_TEAM_H10_BRIDGE_R3.md F3 latent
+    regression risk):
       When `validate_predicate_reads=True` (default), every `pr` op in
-      every transaction must have a matching `(tid, op_idx)` key in
-      `obs.predicate_reads`. An empty result must be encoded as
+      every COMMITTED transaction must have a matching `(tid, op_idx)`
+      key in `obs.predicate_reads`. An empty result must be encoded as
       `obs.predicate_reads[(tid, j)] = []`, not by omission.
       A missing key raises `PredicateReadShapeError` naming the
       offending `(tid, j)` pair.
 
-      Pass `validate_predicate_reads=False` to opt out (preserves the
-      pre-R3 behavior where missing keys silently default to `[]`
-      inside the Clojure bridge). The opt-out is intended for
-      regression probes that deliberately exercise the silent-default
-      path (e.g. probe4.clj's `f3-missing-pr-entry`).
+      Aborted transactions are EXEMPT from this validation: a tx that
+      aborted before reaching its `pr` op legitimately has no
+      observation to record, and the harness's abort-skip path
+      (`harness.py` PostgreSQL driver, `obs.aborted.get(tid)` guards)
+      produces exactly that shape. R3 default-True without this
+      exemption introduced a latent crash path on aborted-before-pr
+      observations; R4 closes it. Aborted-tx pr ops still serialize
+      with the silent default (`[]`) on the bridge side, which is
+      consistent with the cp checker treating aborted-tx ops as
+      non-events anyway.
+
+      Pass `validate_predicate_reads=False` to opt out entirely
+      (preserves the pre-R3 behavior where missing keys silently
+      default to `[]` inside the Clojure bridge for ALL txs).
+      The opt-out is intended for regression probes that
+      deliberately exercise the silent-default path (e.g. probe4.clj's
+      `f3-missing-pr-entry`).
 
     See `scripts/h10_bridge_audit/probe4.clj` (`probe-f3-validation-*`)
     for the regression coverage that locks down both the strict-default
@@ -93,6 +107,10 @@ def observation_to_history_json(
     if validate_predicate_reads:
         missing: list[tuple[int, int]] = []
         for tid, txn in enumerate(sk.transactions):
+            # R4: aborted txs are exempt — their pr ops never executed,
+            # so a missing entry is the legitimate observation.
+            if obs.aborted.get(tid, False):
+                continue
             for j, op in enumerate(txn.ops):
                 if op.kind is OpKind.PREDICATE_READ:
                     if (tid, j) not in obs.predicate_reads:
