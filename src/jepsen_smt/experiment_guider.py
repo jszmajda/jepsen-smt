@@ -422,7 +422,11 @@ def attach_probe_observation(
     new_start_ns = dict(obs.start_ns)
     new_commit_ns = dict(obs.commit_ns)
     # Probe runs after all existing commits in our naive schedule.
-    last_commit = max(new_commit_ns.values()) if new_commit_ns else 0
+    # I-2 fix: filter out None values from commit_ns (aborted/never-commited
+    # txs may have None) before taking max, which previously raised
+    # TypeError when any commit_ns value was None.
+    non_none_commits = [v for v in new_commit_ns.values() if v is not None]
+    last_commit = max(non_none_commits) if non_none_commits else 0
     new_start_ns[probe_tid] = last_commit + 1
     new_commit_ns[probe_tid] = last_commit + 2
     return Observation(
