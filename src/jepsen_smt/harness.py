@@ -349,6 +349,220 @@ def _execute_op_pg_extended(conn, tid: int, op_idx: int, op: Op, obs: Observatio
         obs.error = (obs.error or "") + f" tx{tid} op{op_idx}: {e};"
 
 
+# ---------- SQLite (WAL) schedule-driven driver ----------
+#
+# SQLite in WAL mode provides snapshot isolation for read transactions:
+# a deferred BEGIN takes its read snapshot at the FIRST SELECT, and that
+# snapshot is preserved for the lifetime of the transaction even as
+# concurrent writers commit new versions to the WAL. This mirrors PG-RR
+# semantics closely enough that the H14 snapshot-aligned probe should
+# observe the same value the target tx's snapshot saw.
+#
+# Caveat vs. PG: SQLite allows AT MOST ONE concurrent writer (the WAL
+# write lock). Workloads where two write transactions overlap cannot be
+# scheduled. The H14 Aphyr workload has T1 fully commit before T0 begins
+# and T2 fully commit before T0 commits, so writers never overlap; this
+# fits within SQLite's constraints. Schedules where two writers OVERLAP
+# will hit a "database is locked" timeout — by design, not a bug.
+
+
+def run_sqlite_scheduled(
+    skeleton: Skeleton,
+    schedule: list,
+    db_path: str = "/tmp/jepsen_smt_h14_sqlite.db",
+    isolation: str = "WAL-SI",
+) -> Observation:
+    """Schedule-driven SQLite WAL driver — analogue of run_postgres_scheduled.
+
+    Same event vocabulary: ("begin", tid), ("op", tid, op_idx),
+    ("commit", tid), ("rollback", tid).
+
+    Returns an `Observation` with `sut="sqlite-scheduled-wal-si"`.
+
+    Implementation notes
+    --------------------
+    - The DB file is recreated on every call (DROP + CREATE), so each run
+      starts from a clean state. Initial state: keys 0..n_keys-1 with v=0,
+      excluding any key that is INSERTed somewhere in the skeleton.
+    - WAL mode is enabled on the helper connection.
+    - Per-tx connections use `isolation_level=None` (we manage txs with
+      explicit BEGIN/COMMIT). Read-only txs use `BEGIN` (deferred), which
+      establishes the read snapshot at the first SELECT — matching PG-RR.
+    - Write txs use `BEGIN IMMEDIATE`, which acquires the WAL writer
+      lock immediately. If another writer holds the lock, this raises
+      OperationalError with "database is locked"; the tx is marked
+      aborted. In the Aphyr workload writers never overlap, so this
+      doesn't fire.
+    - We do not know in advance whether a tx will write, so we look at
+      the skeleton's tx body: if any op is WRITE/INSERT/DELETE, we use
+      BEGIN IMMEDIATE; otherwise BEGIN (deferred).
+    - `statement_timeout`/`lock_timeout` on PG → `timeout=N` on the
+      sqlite3.connect (5s here).
+    """
+    obs = Observation(skeleton=skeleton,
+                      sut=f"sqlite-scheduled-{isolation.lower().replace(' ','-')}")
+    conns: dict[int, sqlite3.Connection] = {}
+    helper: Optional[sqlite3.Connection] = None
+    for tid in range(skeleton.n_txns):
+        obs.aborted[tid] = False
+
+    # Determine per-tx write-ness from the skeleton.
+    def _tx_is_writer(tid: int) -> bool:
+        return any(o.kind in (OpKind.WRITE, OpKind.INSERT, OpKind.DELETE)
+                   for o in skeleton.transactions[tid].ops)
+
+    try:
+        # Recreate the DB file from scratch and enable WAL.
+        import os
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                os.remove(db_path + suffix)
+            except FileNotFoundError:
+                pass
+        helper = sqlite3.connect(db_path, isolation_level=None, timeout=5)
+        helper.execute("PRAGMA journal_mode=WAL")
+        helper.execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+        inserted_keys = {
+            op.key for txn in skeleton.transactions for op in txn.ops
+            if op.kind == OpKind.INSERT
+        }
+        for k in range(skeleton.n_keys):
+            if k in inserted_keys:
+                continue
+            helper.execute("INSERT INTO kv (k, v) VALUES (?, 0)", (k,))
+
+        completed: set[int] = set()
+        for ev_idx, event in enumerate(schedule):
+            kind = event[0]
+            tid = event[1]
+            if kind == "begin":
+                if tid in completed or tid in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: begin tx{tid} after "
+                        f"{'completion' if tid in completed else 'prior begin'};")
+                    continue
+                if obs.aborted.get(tid):
+                    continue
+                c = sqlite3.connect(db_path, isolation_level=None, timeout=5)
+                conns[tid] = c
+                obs.start_ns[tid] = time.perf_counter_ns()
+                begin_kind = "BEGIN IMMEDIATE" if _tx_is_writer(tid) else "BEGIN"
+                try:
+                    c.execute(begin_kind)
+                except sqlite3.OperationalError as e:
+                    obs.aborted[tid] = True
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: begin tx{tid} ({begin_kind}): {e};")
+            elif kind == "op":
+                if tid in completed:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: op on completed tx{tid};")
+                    continue
+                if obs.aborted.get(tid) or tid not in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: op on tx{tid} that "
+                        f"{'is aborted' if obs.aborted.get(tid) else 'has no connection'};")
+                    continue
+                op_idx = event[2]
+                if op_idx >= len(skeleton.transactions[tid].ops):
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: op_idx {op_idx} out of range "
+                        f"for tx{tid};")
+                    continue
+                op = skeleton.transactions[tid].ops[op_idx]
+                _execute_op_sqlite_extended(conns[tid], tid, op_idx, op, obs)
+            elif kind == "commit":
+                if tid in completed:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: double commit tx{tid};")
+                    continue
+                if tid not in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: commit tx{tid} without begin;")
+                    continue
+                if obs.aborted.get(tid):
+                    try:
+                        conns[tid].execute("ROLLBACK")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    obs.commit_ns[tid] = time.perf_counter_ns()
+                    completed.add(tid)
+                    continue
+                try:
+                    conns[tid].execute("COMMIT")
+                    obs.commit_ns[tid] = time.perf_counter_ns()
+                except Exception as e:  # noqa: BLE001
+                    obs.aborted[tid] = True
+                    obs.commit_ns[tid] = time.perf_counter_ns()
+                    obs.error = (obs.error or "") + f" commit tx{tid}: {e};"
+                completed.add(tid)
+            elif kind == "rollback":
+                if tid in completed:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: double rollback tx{tid};")
+                    continue
+                if tid not in conns:
+                    obs.error = (obs.error or "") + (
+                        f" event #{ev_idx}: rollback tx{tid} without begin;")
+                    continue
+                try:
+                    conns[tid].execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    pass
+                obs.aborted[tid] = True
+                obs.commit_ns[tid] = time.perf_counter_ns()
+                completed.add(tid)
+            else:
+                obs.error = (obs.error or "") + (
+                    f" event #{ev_idx}: unknown event kind {kind!r};")
+
+        # Final-state read.
+        try:
+            cur = helper.execute("SELECT k, v FROM kv")
+            for row in cur.fetchall():
+                obs.final_state[row[0]] = row[1]
+        except sqlite3.Error as e:
+            obs.error = (obs.error or "") + f" final-state read: {e};"
+    finally:
+        for c in conns.values():
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if helper is not None:
+            try:
+                helper.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return obs
+
+
+def _execute_op_sqlite_extended(conn, tid: int, op_idx: int,
+                                op: Op, obs: Observation) -> None:
+    """Like _execute_op (sqlite), plus INSERT and DELETE."""
+    try:
+        if op.kind == OpKind.READ:
+            cur = conn.execute("SELECT v FROM kv WHERE k = ?", (op.key,))
+            row = cur.fetchone()
+            obs.reads[(tid, op_idx)] = row[0] if row else None
+        elif op.kind == OpKind.WRITE:
+            conn.execute("UPDATE kv SET v = ? WHERE k = ?", (op.value, op.key))
+        elif op.kind == OpKind.INSERT:
+            conn.execute("INSERT INTO kv (k, v) VALUES (?, ?)",
+                         (op.key, op.value))
+        elif op.kind == OpKind.DELETE:
+            conn.execute("DELETE FROM kv WHERE k = ?", (op.key,))
+        elif op.kind == OpKind.PREDICATE_READ:
+            where = predicate_to_sql(op.predicate)
+            cur = conn.execute(f"SELECT k, v FROM kv WHERE {where} ORDER BY k")
+            obs.predicate_reads[(tid, op_idx)] = [tuple(r) for r in cur.fetchall()]
+        elif op.kind == OpKind.ABORT:
+            pass
+    except sqlite3.Error as e:
+        obs.aborted[tid] = True
+        obs.error = (obs.error or "") + f" tx{tid} op{op_idx}: {e};"
+
+
 def run_noop_sut(skeleton: Skeleton) -> Observation:
     """Reference broken SUT: returns 0 for every read, accepts every
     write silently, never aborts, and leaves the DB unchanged. Used as
