@@ -1,7 +1,6 @@
 # Pinned dependencies for the Jepsen+SMT experiments. Targets Python 3.14
-# on macOS arm64. All Python deps install from wheels except pyapproxmc
-# (built from source, fast). Two non-Python prerequisites must be present
-# on the system; see INSTALL_NOTES.md.
+# on macOS arm64. All Python deps install from wheels. Two non-Python
+# prerequisites must be present on the system; see INSTALL_NOTES.md.
 #
 # System prereqs (install via Homebrew):
 #   brew install yices2     # libyices.dylib for the `yices` Python pkg
@@ -13,8 +12,10 @@ z3-solver==4.16.0.0
 cvc5==1.3.3
 yices==1.1.6
 
-# Tier 2 — model counting (E9)
-pyapproxmc==4.1.24
+# (Tier 2 — pyapproxmc was removed in R2 — the bridge produced wrong
+#  numbers because it counted Tseitin auxiliaries rather than the
+#  serial-order projection variables. See HYPOTHESES.md H16 history
+#  and RED_TEAM_H16_COUNTING.md.)
 
 # Tier 3 — graph + scientific stack (E5, E6, E7, E8, all analysis)
 networkx==3.6.1

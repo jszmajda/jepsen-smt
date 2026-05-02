@@ -1,7 +1,8 @@
 """H16 property test: SER / strict-SER counts agree with brute-force.
 
-For each of the boundary cases in `e13_boundary_map.py` that are
-small enough to enumerate (N ≤ 5 committed txs), this script:
+For every boundary case in `e13_boundary_map.py` that's small enough
+to enumerate exhaustively (N ≤ 4 committed txs by default), this
+script:
 
 1. Enumerates all N! permutations of committed-tx commit order.
 2. For each permutation, simulates the underlying PG row-state
@@ -20,6 +21,19 @@ This is a purely independent reproduction — no Z3, no shared logic
 with `inference.py` or `counting.py` (it does borrow
 `_is_initially_populated` for the universe-bookkeeping rule, since
 that is a property of the harness contract not of either checker).
+
+R3 update (per RED_TEAM_H16_COUNTING_R2 Mutation E): the prior
+hand-curated 6-case PICK_NAMES list was a sample-bias artifact that
+masked 4 disagreements. The corpus is now exercised exhaustively up
+to N≤4. The 4 disagreements found by R2:
+  - aborted predicate reader (pos[] inflation over aborted txs)
+  - WRITE-DELETE-WRITE-NULL (NULL-read encoding excluded pure-WRITE
+    no-op writers from the [delete, reader] window)
+  - delete-removes-from-pred-result + S2-shape DELETE pred=neq,v,0
+    (matching-value encoding allowed DELETE-before-pure-WRITE-on-
+    initially-populated which would no-op the writer)
+have all been fixed in counting.py and the corpus now agrees with
+brute-force.
 
 Inspired by R1 (`RED_TEAM_H16_COUNTING.md` Mutation 1) which built
 exactly this kind of brute-force enumerator and used it to confirm
@@ -255,34 +269,25 @@ def brute_count_strict_ser(obs: Observation) -> int:
 # ---------- Test harness ----------
 
 
-PICK_NAMES = [
-    "RYOW predicate",
-    "read-only predicates",
-    "membership-phantom (eq)",
-    "insert-then-point-read-cross-tx",
-    "S2-shape DELETE pred=all sequential",
-    "INSERT-DELETE-INSERT-NULL (real-time forces last)",
-]
+N_LIMIT = 4  # enumerate all 4! = 24 permutations per case at most
 
 
 def main():
-    by_name = {c.name: c for c in CASES}
     print("=== H16 property test: brute-force SER / strict-SER vs counting.py ===\n")
+    print(f"Sweeping every boundary case with N <= {N_LIMIT} committed txs.\n")
     print(f"{'case':<55} {'brute SER':>10} {'E13 SER':>10} "
           f"{'brute s-SER':>12} {'E13 s-SER':>10}")
     print("-" * 100)
     failures = []
     assertions = 0
-    for name in PICK_NAMES:
-        if name not in by_name:
-            print(f"!! missing case: {name}")
-            failures.append(name)
-            continue
-        c = by_name[name]
+    n_cases = 0
+    skipped = 0
+    for c in CASES:
         n_committed = len(_committed_tids(c.observation))
-        if n_committed > 5:
-            print(f"{c.name:<55} (skipped: N={n_committed} > 5)")
+        if n_committed > N_LIMIT:
+            skipped += 1
             continue
+        n_cases += 1
         brute_ser = brute_count_ser(c.observation)
         e13_ser = count_ser_orders(c.observation,
                                    max_models=2000,
@@ -303,12 +308,13 @@ def main():
                 f"strict-SER={e13_strict.count}")
 
     print()
+    print(f"({skipped} cases skipped: N > {N_LIMIT})")
     if failures:
-        print(f"FAIL: {len(failures)} mismatch(es):")
+        print(f"FAIL: {len(failures)} mismatch(es) over {n_cases} cases:")
         for f in failures:
             print(f"  - {f}")
         sys.exit(1)
-    print(f"PASS ({assertions} assertions on {len(PICK_NAMES)} cases)")
+    print(f"PASS ({assertions} assertions on {n_cases} cases)")
 
 
 if __name__ == "__main__":
