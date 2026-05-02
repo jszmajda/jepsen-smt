@@ -5,45 +5,69 @@ Given an Observation, we rebuild the SAT formula that `check_si` /
 `check_ser` would solve, then count the number of distinct *serial
 orders* (or *commit-rank orders*) consistent with the observation.
 
-For Adya/Elle's information-theoretic frame this is the meaningful
-count: a history that's "SER-consistent" can be consistent with many
-different serial orders, and the number is informative.
+What we measure (read this first — the projection is load-bearing):
+================================================================
 
-Two counting paths are exposed:
+A history that's "SER-consistent" admits some number of distinct
+serial orders that explain it. We count those orders. But there is no
+canonical "the count" — *what we count is a function of which
+projection we apply to the underlying SMT model space*. Round 1
+red-team review (`RED_TEAM_H16_COUNTING.md`, Mutation 2) demonstrated
+this concretely: swapping SI's projection from rank-of-commit to
+joint event-rank of starts+commits changed headline numbers from
+24→73 on INSERT-DELETE-INSERT-NULL, 3→9 on S2-shape DELETE, and 2→6
+on read-only predicates. **The choice of projection is not a "design
+call" — it is a definition of what one is measuring.**
 
-1. `count_ser_orders` / `count_si_commit_orders`:
-   exact counting via Z3 blocking-clause enumeration. Projects on the
-   permutation of committed-tx positions (or, for SI, on the
-   rank-order induced by commit timestamps). Bounded by `max_models`
-   to keep the loop terminating; if the cap is hit, we report
-   `cap_reached=True` and the count becomes a lower bound.
+The projections this module commits to:
 
-2. `approxmc_count_dimacs`: best-effort #SAT via ApproxMC. We bit-blast
-   the SMT formula to CNF using Z3's tactic, then hand the CNF to
-   pyapproxmc. The count is over CNF *variable assignments* — not over
-   semantic serial orders — so it's only directly comparable to the
-   blocking-clause count after a projection step. We expose the raw
-   number with that caveat documented in the result.
+- **SER / strict-SER**: project on the integer values of `pos[]`
+  (the permutation of committed-tx positions). Two SMT models with
+  the same `pos[]` permutation are the same SER serial order.
+  Justification: Adya's serializability is defined as the existence
+  of a total order over committed transactions; the natural counting
+  unit is "how many such total orders explain the observation".
+- **SI**: project on the *rank order* of `commit[]` integer
+  timestamps over committed transactions. Two SMT models with the
+  same commit-rank are the same SI commit order. Justification: Adya
+  PL-SI is defined relative to commit-time totality; snapshot-time
+  freedom is intentional and the count over commit-rank is the
+  cleanest equivalent of the SER unit.
 
-Limitations & honesty notes (read these before believing the numbers):
+**Other reasonable projections give different numbers.** Examples
+that have been tested and produce different numbers (R1 mutation 2):
 
-- The blocking-clause path counts *projected* assignments, so the
-  count is the count of distinct serial orders, not the count of Z3
-  variable assignments. The projection key matters: see
-  `_position_key_ser` and `_rank_key_si`.
-- ApproxMC is approximate (PAC: count within `(1+epsilon)` of true
-  with probability `1-delta`). Defaults: epsilon=0.8, delta=0.2.
-- ApproxMC operates on the *bit-blasted* CNF, which has many auxiliary
-  Tseitin variables. Counting over the full variable set inflates the
-  count by 2^(num_aux) compared to the projected count we want. We
-  attempt projection by passing the input-Bool variable set as the
-  projection argument — but Z3's bit-blasting names auxiliaries
-  internally; recovering the "input" set is heuristic. Take the
-  ApproxMC numbers as a sanity-check companion to the blocking-clause
-  count, not as a primary measurement.
-- Counting RC is degenerate under the current encoder: `check_rc` is
+- joint event-rank of (start[], commit[]) interleaved as a 2N-element
+  permutation: distinguishes more SMT models than rank-of-commit
+  alone, gives larger headline counts at SI.
+- projection that includes aborted-tx positions: same SER number;
+  meaningless but still a defensible choice for some questions.
+
+The "n_total = N!" denominator only fits the rank/permutation
+projections committed to here. **Comparing SI counts to SER counts
+is fair only insofar as both are projected onto similarly-shaped
+spaces** (rank of N committed txs in both); the denominators agree
+but the *spaces being ranked* are different (commit-time integers vs
+permutation positions). Cross-level count comparisons are best read
+qualitatively (does L1 admit strictly more orderings than L2?) not
+quantitatively (the literal ratio is in different "currencies").
+
+Counting paths exposed:
+
+- `count_ser_orders` / `count_si_commit_orders` /
+  `count_strict_ser_orders`: exact counting via Z3 blocking-clause
+  enumeration. Bounded by `max_models` to keep the loop terminating;
+  if the cap is hit, we report `cap_reached=True` and the count is a
+  lower bound.
+- `count_rc`: degenerate under the current encoder — `check_rc` is
   pure-Python (no Z3 solver), so there's no formula to count. We
-  return 1 (consistent) or 0 (not) and note this.
+  return 1 (consistent) or 0 (not).
+
+(There used to be an ApproxMC bridge; R1 review found it returns
+`count=1` on UNSAT formulas, off by 120x on N=5 free-permutation
+cases, and ~14x off on IDIN SI. It's been removed — the projection
+into CNF was over Tseitin auxiliaries, not the input variables that
+encode serial-order choices, so the numbers had no useful semantics.)
 
 If a case has more legal models than `max_models` (default 5000) the
 function returns `count = max_models, cap_reached = True`. That's an
@@ -84,7 +108,7 @@ class CountResult:
     n_total: int                     # reference denominator (N! for committed txs)
     cap_reached: bool = False        # True iff blocking-clause loop hit max_models
     elapsed_s: float = 0.0
-    method: str = "blocking-clause"  # "blocking-clause" | "approxmc" | "rc-degenerate"
+    method: str = "blocking-clause"  # "blocking-clause" | "rc-degenerate"
     notes: list[str] = field(default_factory=list)
 
     def fraction(self) -> float:
@@ -719,136 +743,6 @@ def count_rc(obs: Observation, timeout_ms: int = 5000) -> CountResult:
                "binary (consistent or not). For richer RC counting we "
                "would need to count distinct read-from skeletons, "
                "which is a different question." if ok else why])
-
-
-# ---------- ApproxMC bridge (best-effort) ----------
-
-
-def approxmc_count_dimacs(obs: Observation, level: str = "ser",
-                          epsilon: float = 0.8, delta: float = 0.2,
-                          timeout_ms: int = 5000) -> CountResult:
-    """Best-effort: bit-blast the SMT formula to CNF and pass to
-    pyapproxmc. Returns the raw model count (NOT projected on serial
-    order) — see module docstring for caveats. Mostly here as a
-    sanity-check companion to the blocking-clause counter.
-
-    Returns CountResult with method='approxmc'. count = cell_count
-    * 2^hash_count from pyapproxmc's PAC count.
-    """
-    import pyapproxmc
-
-    t0 = time.time()
-    if level == "ser":
-        s, _vars, infeasible, why = _build_ser_solver(obs, timeout_ms=timeout_ms)
-    elif level == "si":
-        s, _start, _commit, infeasible, why = _build_si_solver(obs, timeout_ms=timeout_ms)
-    elif level == "strict-ser":
-        s, _vars, infeasible, why = _build_strict_ser_solver(obs, timeout_ms=timeout_ms)
-    else:
-        return CountResult(level=level, consistent=False, count=0,
-                           n_total=0, method="approxmc",
-                           notes=[f"unsupported level: {level}"])
-    committed = _committed_tids(obs)
-    n_total = _factorial(len(committed))
-    if infeasible:
-        return CountResult(level=level, consistent=False, count=0,
-                           n_total=n_total, elapsed_s=time.time() - t0,
-                           method="approxmc",
-                           notes=[f"pre-pass infeasible: {why}"])
-
-    # Bit-blast the goal to CNF.
-    g = z3.Goal()
-    for assertion in s.assertions():
-        g.add(assertion)
-
-    try:
-        tactic = z3.Then(z3.Tactic('simplify'),
-                         z3.Tactic('bit-blast'),
-                         z3.Tactic('tseitin-cnf'))
-        cnf_goals = tactic(g)
-    except z3.Z3Exception as e:
-        return CountResult(level=level, consistent=False, count=0,
-                           n_total=n_total, elapsed_s=time.time() - t0,
-                           method="approxmc",
-                           notes=[f"bit-blast failed: {e}"])
-
-    if len(cnf_goals) == 0:
-        return CountResult(level=level, consistent=False, count=0,
-                           n_total=n_total, elapsed_s=time.time() - t0,
-                           method="approxmc",
-                           notes=["tactic produced 0 CNF goals (UNSAT)"])
-
-    # Convert Z3 CNF goal -> DIMACS clauses.
-    cnf_goal = cnf_goals[0]
-    if cnf_goal.size() == 0:
-        # Trivially SAT: 1 model (every variable is unconstrained).
-        return CountResult(level=level, consistent=True, count=1,
-                           n_total=n_total, elapsed_s=time.time() - t0,
-                           method="approxmc",
-                           notes=["CNF was empty after simplification"])
-
-    var_to_lit: dict = {}
-    clauses: list[list[int]] = []
-    next_var = [1]
-
-    def lit_for(expr) -> int:
-        # Z3 Bool literal. Strip Not().
-        neg = False
-        e = expr
-        while z3.is_not(e):
-            neg = not neg
-            e = e.children()[0]
-        key = e.get_id() if hasattr(e, 'get_id') else str(e)
-        if key not in var_to_lit:
-            var_to_lit[key] = next_var[0]
-            next_var[0] += 1
-        v = var_to_lit[key]
-        return -v if neg else v
-
-    def expr_to_clause(e):
-        if z3.is_or(e):
-            return [lit_for(c) for c in e.children()]
-        if z3.is_true(e):
-            return None  # tautology, skip
-        if z3.is_false(e):
-            return []  # empty clause = UNSAT
-        # Single literal
-        return [lit_for(e)]
-
-    for i in range(cnf_goal.size()):
-        e = cnf_goal.get(i)
-        c = expr_to_clause(e)
-        if c is None:
-            continue
-        if c == []:
-            return CountResult(level=level, consistent=False, count=0,
-                               n_total=n_total, elapsed_s=time.time() - t0,
-                               method="approxmc",
-                               notes=["CNF contains empty clause -> UNSAT"])
-        clauses.append(c)
-
-    if not clauses:
-        return CountResult(level=level, consistent=True, count=1,
-                           n_total=n_total, elapsed_s=time.time() - t0,
-                           method="approxmc",
-                           notes=["no clauses after Tseitin (trivially SAT)"])
-
-    counter = pyapproxmc.Counter(epsilon=epsilon, delta=delta)
-    for c in clauses:
-        counter.add_clause(c)
-    projection = list(range(1, next_var[0]))
-    cell, hash_count = counter.count(projection)
-    raw_count = cell * (2 ** hash_count)
-
-    return CountResult(
-        level=level, consistent=raw_count > 0, count=raw_count,
-        n_total=n_total, elapsed_s=time.time() - t0, method="approxmc",
-        notes=[
-            f"epsilon={epsilon}, delta={delta}",
-            f"CNF: {next_var[0]-1} vars, {len(clauses)} clauses",
-            f"raw count over CNF assignments (NOT projected on serial "
-            f"order); compare to blocking-clause count with caution",
-        ])
 
 
 # ---------- Top-level convenience ----------
