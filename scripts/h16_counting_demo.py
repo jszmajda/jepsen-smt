@@ -5,7 +5,14 @@ should highlight the difference between L-legality (binary) and
 L-counts (cardinal). Runs the counter at all four isolation levels
 and reports `(k_legal, n_total)` per level.
 
-Also runs the ApproxMC bridge on a couple of cases as a sanity check.
+Round 1 red-team review (`RED_TEAM_H16_COUNTING.md`) removed the
+ApproxMC bridge from the headline output: it was returning `count=1`
+on UNSAT formulas (silent false-positive) and was off by orders of
+magnitude on the cases where the blocking-clause count exceeded one.
+The projection into CNF was over Tseitin auxiliaries rather than the
+input variables encoding serial-order choices, so the numbers had no
+useful interpretation. The blocking-clause path is now the only
+counting method exposed.
 
 Run with:
     .venv/bin/python -m scripts.h16_counting_demo
@@ -19,9 +26,7 @@ from pathlib import Path
 # Ensure project src is importable when running as a script.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from jepsen_smt.counting import (
-    approxmc_count_dimacs, count_all_levels, CountResult,
-)
+from jepsen_smt.counting import count_all_levels, CountResult
 from jepsen_smt.inference import classify
 
 # Pull cases by name from boundary map.
@@ -87,24 +92,6 @@ def main():
             print(f"  {lvl:<53} {fmt_result(r):<14} "
                   f"{str(r.consistent):<14} {r.elapsed_s:>6.3f}s")
         rows.append((c.name, c.expected, verdict, results))
-        print()
-
-    # ApproxMC sanity check on two cases — one with known multiple SER
-    # orders, one with a single forced order.
-    print("=== ApproxMC bridge (sanity, raw CNF count, NOT projected) ===\n")
-    for name in ("read-only predicates", "insert-then-point-read-cross-tx"):
-        if name not in by_name:
-            continue
-        c = by_name[name]
-        print(f"case: {c.name}")
-        for lvl in ("ser", "si"):
-            try:
-                r = approxmc_count_dimacs(c.observation, level=lvl,
-                                          epsilon=0.8, delta=0.2)
-                print(f"  {lvl}: count≈{r.count}  ({r.notes[-1] if r.notes else ''})  "
-                      f"{r.elapsed_s:.3f}s")
-            except Exception as e:
-                print(f"  {lvl}: ApproxMC bridge failed: {type(e).__name__}: {e}")
         print()
 
     return rows
