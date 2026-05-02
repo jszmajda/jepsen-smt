@@ -113,11 +113,15 @@ class GhostFamily:
     For per-level detail, see `per_level` (per-level forced/free is
     available via `forced_at_level` / `free_at_level`).
 
-    Per the F1 fix (R1 finding F1), the synthetic pin is now placed in a
-    NEW synthetic transaction whose start_ns matches the snapshot tx's,
-    so RYOW-from-prior-writes-in-snapshot-tx no longer mislabels the
-    ghost value. Per the F2 fix, per-candidate consistency is recorded
-    per-level (not lumped over OR of levels).
+    Per the F1 fix (R1 finding F1), the synthetic pin is now PREPENDED
+    into the snapshot transaction itself (Approach B in the rework brief),
+    placed at op_idx=0 so it precedes any of T0's own writes — eliminating
+    the RYOW-from-prior-writes-in-snapshot-tx mislabel. (An earlier
+    Approach A using a separate synthetic transaction was tried and
+    rejected because it didn't share T0's snapshot constraints; see
+    `_modify_observation_with_ghost_pin` for the full rationale.)
+    Per the F2 fix, per-candidate consistency is recorded per-level
+    (not lumped over OR of levels).
     """
 
     # (snapshot_tid, key) -> uniquely consistent value (int or ABSENT/None)
