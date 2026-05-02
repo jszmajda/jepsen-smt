@@ -22,12 +22,14 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from jepsen_smt.experiment_guider import (
     Probe,
+    attach_probe_observation,
+    attach_probe_to_skeleton,
     estimate_h_before,
     propose_probes,
 )
 from jepsen_smt.ghost_family import ABSENT, extract_ghost_family
 from jepsen_smt.harness import Observation
-from jepsen_smt.model import Op, Skeleton, Transaction
+from jepsen_smt.model import Op, OpKind, Skeleton, Transaction
 
 
 def banner(s: str) -> None:
@@ -102,18 +104,80 @@ def case_aphyr_range_and_rank() -> None:
     return obs, family, probes
 
 
-def mock_execute_top_probe(obs, family, probes) -> None:
-    """Internal-pin mock: re-extract the GhostFamily after pinning the
-    target position to one specific candidate from its free set, by
-    using `_modify_observation_with_ghost_pin` directly. This is the
-    same internal pinning the API uses for enumeration; here we apply
-    it as a *terminal* pin to demonstrate the family narrowing.
+def _post_history_state(obs: Observation) -> dict[int, object]:
+    """Compute the post-history state of the kv table: for each key,
+    the value the table would hold after all (committed) ops in the
+    skeleton execute in tid order.
 
-    The real PG-backed flow (E3) will run the probe tx against the SUT
-    and merge the new observation; this internal-pin mock is the
-    cleanest in-process equivalent for the E2 demo.
+    Sufficient for the demo's mock-execute: we serialize tid-order,
+    apply WRITE/INSERT/DELETE deterministically, and report the final
+    visible state. ABSENT (None) means the key is not present.
     """
-    banner("Mock-execute: top-1 probe pins target to one free candidate")
+    state: dict[int, object] = {}
+    sk = obs.skeleton
+    # Pre-populate keys 0..n_keys-1 with value 0 unless explicitly
+    # inserted by some tx — mirror harness.run_postgres_scheduled
+    # initialization.
+    inserted_keys = {
+        op.key for tx in sk.transactions for op in tx.ops
+        if op.kind == OpKind.INSERT
+    }
+    for k in range(sk.n_keys):
+        if k not in inserted_keys:
+            state[k] = 0
+    for tx in sk.transactions:
+        if obs.aborted.get(tx.tid):
+            continue
+        for op in tx.ops:
+            if op.kind == OpKind.WRITE:
+                state[op.key] = op.value
+            elif op.kind == OpKind.INSERT:
+                state[op.key] = op.value
+            elif op.kind == OpKind.DELETE:
+                state.pop(op.key, None)
+    return state
+
+
+def _simulate_probe_reads(obs: Observation, probe: Probe) -> dict:
+    """Simulate the read results a probe tx would observe when run as a
+    fresh transaction *after* all existing commits — matching the
+    schedule emitted by `_existing_schedule_template` (probe tx last).
+
+    Returns a dict keyed `(probe_tid, op_idx) -> value` for point reads,
+    or `(probe_tid, op_idx) -> [(k, v), ...]` for predicate reads.
+    """
+    state = _post_history_state(obs)
+    probe_tid = obs.skeleton.n_txns
+    out: dict[tuple[int, int], object] = {}
+    for j, op in enumerate(probe.probe_tx_ops):
+        if op.kind == OpKind.READ:
+            v = state.get(op.key)
+            out[(probe_tid, j)] = v  # None means absent
+        elif op.kind == OpKind.PREDICATE_READ:
+            from jepsen_smt.model import predicate_matches
+            rows = [
+                (kk, vv) for kk, vv in state.items()
+                if vv is not None and predicate_matches(op.predicate, kk, vv)
+            ]
+            out[(probe_tid, j)] = sorted(rows)
+    return out
+
+
+def mock_execute_top_probe(obs, family, probes) -> None:
+    """Schedule-faithful mock-execute: attach the probe as a fresh tx
+    at the end of the schedule (matching the schedule_events emitted by
+    propose_probes), simulate what the probe would observe against the
+    post-history state, and re-extract the GhostFamily on the augmented
+    observation.
+
+    R2 finding F-B rework: the previous mock used
+    `_modify_observation_with_ghost_pin`, which prepended a synthetic
+    READ at op_idx=0 of T0 — pinning T0's *snapshot view*. The emitted
+    schedule places the probe as a fresh tx running AFTER all existing
+    commits, which reads the post-history value, NOT T0's snapshot.
+    Those constraints differ. This mock now matches the schedule.
+    """
+    banner("Mock-execute: top-1 probe runs as fresh tx after all commits")
     if not probes:
         print("(no probes; skip)")
         return
@@ -121,44 +185,57 @@ def mock_execute_top_probe(obs, family, probes) -> None:
     if not top.targets:
         print("(top probe has no targets; skip)")
         return
-    pos = top.targets[0]
-    if pos not in family.free_versions:
-        print(f"(top probe targets {pos} not in free_versions; skip)")
-        return
-    cands = family.free_versions[pos]
-    pinned = None
-    for c in sorted(cands, key=lambda x: (x is ABSENT, x if x is not ABSENT else -1)):
-        if c is not ABSENT:
-            pinned = c
-            break
-    snap_tid, k = pos
-    print(f"Top probe targets {pos}; mock-execution returns {pinned!r}.")
-    # Use the internal pin helper: prepends a synthetic READ at the head
-    # of the snapshot tx, with the read returning the pinned value.
-    # That's a true constraint on T0's snapshot view of `k`.
-    from jepsen_smt.ghost_family import _modify_observation_with_ghost_pin
-    # op_idx for the predicate read in T0 is 0 (first op).
-    pinned_obs = _modify_observation_with_ghost_pin(obs, snap_tid, 0, k, pinned)
+    print(f"Top probe targets {top.targets}; "
+          f"probe_tx_ops = {top.probe_tx_ops}")
+
+    # F-C path: build matched (skeleton, schedule) pair so callers can
+    # plumb directly into run_postgres_scheduled. We don't run PG here;
+    # we only confirm the helper produces a non-IndexErroring pair.
+    new_sk, new_schedule = attach_probe_to_skeleton(obs, top)
+    print(f"attach_probe_to_skeleton: new_sk has {new_sk.n_txns} txns "
+          f"(was {obs.skeleton.n_txns}); schedule has "
+          f"{len(new_schedule)} events.")
+
+    # F-B path: simulate what the probe tx would observe against the
+    # post-history state, then merge into the observation and re-extract.
+    probe_results = _simulate_probe_reads(obs, top)
+    print(f"Simulated probe reads (post-history): {probe_results}")
+    augmented_obs = attach_probe_observation(obs, top, probe_results)
     new_family = extract_ghost_family(
-        pinned_obs,
+        augmented_obs,
         value_space={0, 25, 50, 75, 100, 200, None},
     )
     print()
-    print("After internal-pin mock:")
+    print("After schedule-faithful mock:")
     print(new_family.summarize())
     h_after = estimate_h_before(new_family)
     h_before = estimate_h_before(family)
     actual = h_before - h_after
     est = top.expected_info_gain
-    # The per-probe estimate is a per-dimension lower bound; the actual
-    # delta can exceed it because the pin also shrinks family_size
-    # (which counts SER orders, not just ghost dimensions). We accept
-    # the estimate as "well-calibrated" when it's within the same
-    # order of magnitude AND <= actual (a conservative under-estimate).
-    well_calibrated = (est <= actual + 0.05) and (est >= 0.5 * actual)
+    # F-A/F-F: the estimate is a best-effort approximate. It can over-
+    # or under-shoot. Report status without claiming "lower bound".
+    if est <= actual + 0.05 and est >= max(0.5 * actual, 0.0):
+        status = "estimate brackets actual (within tolerance)"
+    elif est > actual + 0.05:
+        status = "estimate OVERSHOOTS actual (under naive after-all schedule)"
+    else:
+        status = "estimate UNDERSHOOTS actual"
     print(f"H_before={h_before:.3f}  H_after={h_after:.3f}  "
           f"actual delta={actual:.3f} bits | probe estimate "
-          f"{est:.3f} bits ({'well-calibrated lower bound' if well_calibrated else 'over- or under-shoots'})")
+          f"{est:.3f} bits ({status})")
+    # Honest framing of the calibration result: when the schedule places
+    # the probe after all commits, the probe doesn't constrain T0's
+    # snapshot at all — and may add fresh tx orderings. The estimate
+    # then necessarily overshoots actual delta. E3's job is to refine
+    # the schedule (snapshot-aligned probing) so the probe actually
+    # constrains the targeted ghost position.
+    if actual < est:
+        print()
+        print("NOTE: with the current naive 'probe runs after all commits'")
+        print("schedule, the probe is a fresh tx that does NOT constrain")
+        print("T0's snapshot — so actual delta < estimate is expected.")
+        print("E3 must refine the schedule (snapshot-aligned probing)")
+        print("for the probe to deliver the estimated info-gain.")
 
 
 def case_multiple_free_positions_rank() -> None:
@@ -261,14 +338,17 @@ returns a ranked list of candidate follow-up probes:
   * point-pin probes — read a free key directly to collapse one ghost
     dimension (max info gain per probe).
   * predicate-split probes — partition a free-set by a half-plane
-    predicate (1-bit gain estimate under the uniform-half-split
-    heuristic).
+    predicate. Gain capped at min(log2(|free|), log2(m_numeric+1))
+    bits (R2 finding F-D rework: predicate reads can return up to
+    m+1 outcomes, not just 2).
   * unresolved-point-pin probes — surface positions that the ghost
     enumeration budget couldn't characterize (F5' caveat).
 
-Ranking is by expected Shannon info gain (bits). The top probe on the
-Aphyr range-empty case targets the key with the largest free-set,
-collapsing it to a single value.
+Ranking is by best-effort approximate Shannon info gain (bits). NOT a
+lower bound: under correlated ghost positions or under the naive
+"probe after all commits" schedule, the actual delta can be less than
+the estimate (R2 finding F-A/F-B). E3 will refine the schedule to
+snapshot-aligned probing to actually realize the estimated info-gain.
 
 R1' caveats handled:
   F2' (RC under-count): we score off free_versions (computed at the
