@@ -361,6 +361,24 @@ class VSet:
                 "finite key set first, or call narrow(complete=False) "
                 "to do a presence-only narrowing. (Round-2 fix for "
                 "RED_TEAM_H15_VSET A3.)")
+        if complete and self.key_universe is not None:
+            # R3 fix (RED_TEAM_H15_VSET_R2 finding 5): observed_rows
+            # whose keys lie outside the declared `key_universe`
+            # contradict the "complete=True" promise that the universe
+            # is the full domain. Previously, an empty K=() with
+            # rows=[(0, 7)] silently asserted a row at key 0 even
+            # though 0 was not in the universe — internally consistent
+            # for the solver but a misuse of the API. Reject up front.
+            universe_set = set(self.key_universe)
+            for (k, _) in observed_rows:
+                if k not in universe_set:
+                    raise ValueError(
+                        f"narrow(complete=True): observed row at key "
+                        f"{k} is not in the declared key_universe "
+                        f"{self.key_universe!r}. Either expand the "
+                        f"universe or call narrow(complete=False) "
+                        f"for presence-only narrowing. (Round-3 fix "
+                        f"for RED_TEAM_H15_VSET_R2 K=() corner.)")
         s = solver if solver is not None else z3.Solver()
         for (k, v) in observed_rows:
             s.add(self.explicit_membership_constraint(k, v))
