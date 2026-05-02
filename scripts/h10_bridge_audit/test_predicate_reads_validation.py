@@ -143,7 +143,58 @@ def main() -> int:
         f"got predicate_reads={js4['predicate_reads']}",
     )
 
-    # 6. Multi-missing: all offenders are reported in the message.
+    # 6a. R4: aborted-tx + missing pr entry must NOT raise (exempt).
+    # See RED_TEAM_H10_BRIDGE_R3.md F3 latent regression risk: the R3
+    # PostgreSQL driver's abort-skip path (harness.py) leaves
+    # predicate_reads[(tid, op_idx)] unset whenever a tx aborts before
+    # reaching its pr op. R3's default-True validation was treating
+    # this as a typo; R4 exempts aborted txs.
+    obs_aborted = _mk_obs_with_pr(populate=False)
+    obs_aborted.aborted[1] = True  # T1 (which holds the pr op) aborted
+    js_aborted = observation_to_history_json(obs_aborted)
+    _check(
+        "R4: aborted-tx + missing pr entry: validate=True exempts "
+        "(no raise)",
+        js_aborted["predicate_reads"] == {},
+        f"got predicate_reads={js_aborted['predicate_reads']}",
+    )
+
+    # 6b. R4: NON-aborted tx + missing pr entry still raises even when
+    # OTHER txs in the obs are aborted. The exemption is per-tx, not
+    # global.
+    sk_mixed = Skeleton(
+        transactions=[
+            Transaction(
+                tid=0,
+                ops=[Op(OpKind.PREDICATE_READ, predicate=("all",))],
+            ),
+            Transaction(
+                tid=1,
+                ops=[Op(OpKind.PREDICATE_READ, predicate=("all",))],
+            ),
+        ],
+        n_keys=1,
+    )
+    obs_mixed = Observation(skeleton=sk_mixed)
+    obs_mixed.start_ns = {0: 0, 1: 2}
+    obs_mixed.commit_ns = {0: 1, 1: 3}
+    obs_mixed.aborted[0] = True  # only T0 aborted; T1 is committed and missing
+    raised_mixed = False
+    raised_mixed_msg = ""
+    try:
+        observation_to_history_json(obs_mixed)
+    except PredicateReadShapeError as e:
+        raised_mixed = True
+        raised_mixed_msg = str(e)
+    _check(
+        "R4: per-tx exemption — aborted T0 elided, committed T1 with "
+        "missing pr entry still raises",
+        raised_mixed and "(1, 0)" in raised_mixed_msg
+        and "(0, 0)" not in raised_mixed_msg,
+        raised_mixed_msg or "did not raise",
+    )
+
+    # 7. Multi-missing: all offenders are reported in the message.
     sk_multi = Skeleton(
         transactions=[
             Transaction(

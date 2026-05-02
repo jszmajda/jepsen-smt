@@ -15,17 +15,27 @@
    per R3 — the lint cross-checks the 'Supported translations:' block
    against the cond arms and fires on either-side drift).
 
-   Bridge-cp limitation (F4, R3 honest restatement): cp throws
-   `:elle.closed-predicate/multiple-writes-of-same-value` whenever a
-   given (key, value) pair is committed by two writes/inserts in the
-   history. The trigger is the same-(k,v) collision in cp's processing,
-   NOT history length. N=2 with `T0:[:w :k0 1]; T1:[:w :k0 1]` is
-   sufficient. The R2 framing 'long degenerate histories' was
-   factually wrong. The project's current generators (campaign.py,
-   e13_boundary_map.py) avoid the trigger by emitting distinct values
-   (`100 + tid * 100`), but this is a convention, not a structural
-   property. Probe `f4-short-same-kv-collision` in probe4.clj
-   demonstrates the N=2 trigger empirically.
+   Bridge-cp limitation (F4, R4 tightened restatement): cp throws
+   `:elle.closed-predicate/multiple-writes-of-same-value` only when
+   the SAME (key, value) pair is COMMITTED by two writes/inserts in
+   DISTINCT transactions. Empirical scope (R3 hand-probes + R4
+   probe-runner additions, see RED_TEAM_H10_BRIDGE_R3.md F4 docstring
+   imprecision):
+     - cross-tx, both committed:  TRIGGERS  (probe-f4-short-same-kv-collision)
+     - same-tx, both ops in T0:   does NOT trigger
+                                  (probe-f4-same-tx-no-trigger)
+     - cross-tx with one tx
+       aborted/failed:            does NOT trigger
+                                  (probe-f4-aborted-tx-no-trigger)
+   The trigger is the cross-tx same-(k,v) collision among COMMITTED
+   transactions in cp's processing, NOT history length and NOT
+   intra-tx self-collision. N=2 with `T0:[:w :k0 1]; T1:[:w :k0 1]`
+   (both committed) is sufficient. The R2 framing 'long degenerate
+   histories' was factually wrong; an earlier R3 framing 'any two
+   writes/inserts of same (k,v)' was also too broad. The project's
+   current generators (campaign.py, e13_boundary_map.py) avoid the
+   trigger by emitting distinct values (`100 + tid * 100`), but this
+   is a convention, not a structural property.
 
    Input JSON schema (per transaction):
      {tid, aborted, start_ns, commit_ns,

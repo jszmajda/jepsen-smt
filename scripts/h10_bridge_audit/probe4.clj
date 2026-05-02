@@ -32,7 +32,15 @@
    - F4 trigger demo: `f4-short-same-kv-collision` shows cp's
      `:multiple-writes-of-same-value` exception fires on N=2 same-(k,v)
      histories. R2 framing 'long degenerate' was factually wrong; this
-     probe pins the trigger empirically."
+     probe pins the trigger empirically.
+
+   Round 4 (R4) adds (RED_TEAM_H10_BRIDGE_R3.md F4 docstring tightening):
+   - `f4-same-tx-no-trigger`: same-tx self-collision does NOT throw.
+   - `f4-aborted-tx-no-trigger`: cross-tx where one tx is :fail/aborted
+     does NOT throw (only committed writes count).
+   The runner now also `System/exit 1`s if any probe records
+   `:match? false`, closing the F4 enforcement gap noted in
+   RED_TEAM_H10_BRIDGE_R3.md."
   (:require [clojure.data.json :as json]
             [elle-bridge.classify :as bridge]
             [elle.core :as elle-core]
@@ -254,12 +262,92 @@
                   (= (:ex-type outcome)
                      ":elle.closed-predicate/multiple-writes-of-same-value"))}))
 
+;; =====================================================================
+;; Probe F4-narrow-1: same-tx same-(k,v) does NOT trigger.
+;;
+;; R4 (RED_TEAM_H10_BRIDGE_R3.md F4 docstring imprecision): the prose
+;; in classify.clj's namespace docstring previously implied "any two
+;; writes/inserts of same (k,v)" trigger the cp exception. The R3
+;; review independently verified that same-tx self-collision does NOT
+;; throw. This probe locks that empirical observation into the
+;; automated audit so a future cp upgrade that started raising on
+;; same-tx self-collision would surface as match=false.
+;; =====================================================================
+(defn probe-f4-same-tx-no-trigger []
+  (let [hand-hist (h/history
+                   [{:type :invoke :process -1 :f :init :value {:k0 0}}
+                    {:type :ok     :process -1 :f :init :value {:k0 0}}
+                    {:type :invoke :process 0 :f :txn
+                     :value [[:w :k0 1] [:w :k0 1]] :time 0}
+                    {:type :ok     :process 0 :f :txn
+                     :value [[:w :k0 1] [:w :k0 1]] :time 1}])
+        outcome (try
+                  (cp/check {:consistency-models [:strict-serializable]
+                             :additional-graphs [elle-core/realtime-graph]}
+                            hand-hist)
+                  {:fired? false :ex-type nil :ex-class nil}
+                  (catch clojure.lang.ExceptionInfo e
+                    {:fired? true
+                     :ex-type (str (:type (ex-data e)))
+                     :ex-class (.getName (class e))})
+                  (catch Throwable e
+                    {:fired? true
+                     :ex-type (str (class e))
+                     :ex-class (.getName (class e))}))]
+    {:probe "f4-same-tx-no-trigger"
+     :description "same-tx [:w :k0 1] [:w :k0 1] does NOT fire :multiple-writes-of-same-value (locks down the negative case noted in RED_TEAM_H10_BRIDGE_R3.md F4 docstring imprecision)"
+     :history-shape "T0: [[:w :k0 1] [:w :k0 1]] (single committed tx)"
+     :fired? (:fired? outcome)
+     :ex-type (:ex-type outcome)
+     :ex-class (:ex-class outcome)
+     :match? (false? (:fired? outcome))}))
+
+;; =====================================================================
+;; Probe F4-narrow-2: cross-tx with one aborted/failed does NOT trigger.
+;;
+;; R4 (same red-team finding): writes by an aborted/failed tx do NOT
+;; count for cp's same-(k,v) collision. Two `[:w :k0 1]`s where one is
+;; in a committed tx and the other in a failed tx must NOT throw. This
+;; probe locks the second negative case into the audit.
+;; =====================================================================
+(defn probe-f4-aborted-tx-no-trigger []
+  (let [hand-hist (h/history
+                   [{:type :invoke :process -1 :f :init :value {:k0 0}}
+                    {:type :ok     :process -1 :f :init :value {:k0 0}}
+                    {:type :invoke :process 0 :f :txn :value [[:w :k0 1]] :time 0}
+                    {:type :ok     :process 0 :f :txn :value [[:w :k0 1]] :time 1}
+                    {:type :invoke :process 1 :f :txn :value [[:w :k0 1]] :time 2}
+                    ;; T1 fails (rolled back); cp must not count it.
+                    {:type :fail   :process 1 :f :txn :value [[:w :k0 1]] :time 3}])
+        outcome (try
+                  (cp/check {:consistency-models [:strict-serializable]
+                             :additional-graphs [elle-core/realtime-graph]}
+                            hand-hist)
+                  {:fired? false :ex-type nil :ex-class nil}
+                  (catch clojure.lang.ExceptionInfo e
+                    {:fired? true
+                     :ex-type (str (:type (ex-data e)))
+                     :ex-class (.getName (class e))})
+                  (catch Throwable e
+                    {:fired? true
+                     :ex-type (str (class e))
+                     :ex-class (.getName (class e))}))]
+    {:probe "f4-aborted-tx-no-trigger"
+     :description "cross-tx same-(k,v) where one tx :fail does NOT fire :multiple-writes-of-same-value (only committed writes count)"
+     :history-shape "T0 :ok [[:w :k0 1]]; T1 :fail [[:w :k0 1]]"
+     :fired? (:fired? outcome)
+     :ex-type (:ex-type outcome)
+     :ex-class (:ex-class outcome)
+     :match? (false? (:fired? outcome))}))
+
 (defn -main [& args]
   (let [results [(probe-f3a-missing-pr-entry-consistent)
                  (probe-f3b-multi-missing)
                  (probe-f5a-double-insert-same-key)
                  (probe-f5b-double-insert-cross-tx)
-                 (probe-f4-short-same-kv-collision)]
+                 (probe-f4-short-same-kv-collision)
+                 (probe-f4-same-tx-no-trigger)
+                 (probe-f4-aborted-tx-no-trigger)]
         out-file (or (first args)
                      "scripts/h10_bridge_audit/probes4_results.json")]
     (spit out-file (json/write-str results))
@@ -276,4 +364,16 @@
                        (or (:hand-strongest r)
                            (:with-explicit-empty r)
                            (:hand-explicit-empty r)
-                           "n/a"))))))
+                           "n/a"))))
+    ;; R4 fix (RED_TEAM_H10_BRIDGE_R3.md F4 enforcement gap): the runner
+    ;; previously exited 0 even when one of the probes returned
+    ;; match=false. A future cp upgrade silently changing a throw class
+    ;; would land in JSON only and never block manual gating. Convert
+    ;; the runner into a real CI gate by exiting non-zero whenever any
+    ;; probe records match=false.
+    (let [failures (filter #(false? (:match? %)) results)]
+      (when (seq failures)
+        (println (format "FAIL: %d probe(s) reported match=false: %s"
+                         (count failures)
+                         (vec (map :probe failures))))
+        (System/exit 1)))))
