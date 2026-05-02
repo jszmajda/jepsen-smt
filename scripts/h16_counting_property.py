@@ -269,7 +269,7 @@ def brute_count_strict_ser(obs: Observation) -> int:
 # ---------- Test harness ----------
 
 
-N_LIMIT = 4  # enumerate all 4! = 24 permutations per case at most
+N_LIMIT = 5  # enumerate up to 5! = 120 permutations per case (R4 H18 fix)
 
 
 def main():

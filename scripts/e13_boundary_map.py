@@ -298,10 +298,17 @@ sk = Skeleton([
     Transaction(3, [Op.r(0)]),
 ], n_keys=1)
 CASES.append(case("WRITE-DELETE-WRITE-NULL (real-time forces last)",
-                  "serializable", sk,
+                  "strict-serializable", sk,
                   point_reads={(3, 0): None},
                   start_ns={0: 0, 1: 2, 2: 4, 3: 6},
                   commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+# Case 24 was previously expected="serializable", which reflected the
+# pre-PG-row-state-cross-tx-no-op encoder. Brute-force enumeration of
+# 4! = 24 commit orders agrees with strict-SER (per
+# RED_TEAM_H16_COUNTING_R3.md "Bug A"): under PG row-state semantics,
+# T2's WRITE on the absent row (after T1's DELETE) is a no-op in any
+# real-time-respecting order, so r(0)=NULL is consistent and there
+# exists exactly one strict-ser-respecting permutation.
 
 # 25. predicate-read missing-row with real-time evidence: T0 writes
 #     (0,100); T1 pred-reads eq,v,100 returns []. Real-time T0<T1.
@@ -640,6 +647,42 @@ CASES.append(case("DELETE-then-INSERT intra-tx (effective INSERT)",
                   "strict-serializable", sk,
                   point_reads={(1, 0): 70},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
+
+# 52. H18 smallest witness: T0:INSERT(0,1); T1:WRITE(0,2); T2:r(0)=2.
+#     Pre-fix: `_tx_effective_state` returns None for T1 (pure WRITE on
+#     insertable key, in-isolation row absent so WRITE no-ops), so
+#     `_writers_of_key` drops T1; all four checkers reject as
+#     "no committed writer of value 2". Post-fix: T1 is yielded as a
+#     pure-WRITE-on-insertable writer with the H18 precondition
+#     `pos[T0]<pos[T1]`; brute-force says strict-SER=1 (only
+#     T0<T1<T2). Per RED_TEAM_H16_COUNTING_R3 "bug B" / HYPOTHESES.md
+#     H18.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2)]),
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18 INSERT then pure-WRITE then read=value",
+                  "strict-serializable", sk,
+                  point_reads={(2, 0): 2},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
+
+# 53. H18 sibling: insertable key, pure-WRITE matching value, with
+#     real-time scrambled so commit order != tx-id order. Forces the
+#     encoder to actually use commit_ns rather than the tx-index
+#     fallback. Inserter T0 still commits before WRITE-er T1, so
+#     strict-SER admits.
+sk = Skeleton([
+    Transaction(0, [Op.insert(5, 7)]),
+    Transaction(1, [Op.w(5, 99)]),
+    Transaction(2, [Op.r(5)]),
+], n_keys=6)
+CASES.append(case("H18 widened (insertable key, pure-WRITE, value 99)",
+                  "strict-serializable", sk,
+                  point_reads={(2, 0): 99},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
 
 
 def normalize(s):

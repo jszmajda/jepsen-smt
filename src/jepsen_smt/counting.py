@@ -314,14 +314,32 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                 # key is initially populated, then j's WRITE landed on
                 # present — so no DELETE may sit BEFORE j (else j is
                 # no-op and can't produce v). And if j is non-INSERT
-                # AND key is initially-non-populated, no model exists
-                # (j needs a row to modify and the row never came to be).
+                # AND key is initially-non-populated, j requires some
+                # INSERT-effective writer to precede (H18 / Bug B).
                 cond = [pos[j] < pos[tid]]
                 j_is_insert_eff = j in insert_eff
                 if not j_is_insert_eff and not initially_pop:
-                    # j needs a present row but key is unborn and j
-                    # doesn't INSERT — impossible to reach v from j.
-                    continue
+                    # H18: j is pure-WRITE on insertable key. Need
+                    # some INSERT-effective writer i to precede j AND
+                    # no DELETE-effective writer in (i, j).
+                    delete_eff_tids = [m for (m, m_val) in writers_of_key
+                                       if m_val == DELETE_SENTINEL]
+                    insert_options = []
+                    for i in insert_eff:
+                        if i == j:
+                            continue
+                        sub = [pos[i] < pos[j]]
+                        for m in delete_eff_tids:
+                            if m == i or m == j:
+                                continue
+                            sub.append(z3.Or(pos[m] <= pos[i],
+                                             pos[m] >= pos[j]))
+                        insert_options.append(z3.And(*sub))
+                    if not insert_options:
+                        # No INSERT-effective writer; pure-WRITE never
+                        # takes effect on insertable key.
+                        continue
+                    cond.append(z3.Or(*insert_options))
                 for (m, m_val) in writers_of_key:
                     if m == j:
                         continue
@@ -405,9 +423,26 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                     options = []
                     for (w, _) in matching:
                         w_is_insert_eff = w in insert_eff_k
-                        if not w_is_insert_eff and not initially_pop_k:
-                            continue
                         cond = [pos[w] < pos[tid]]
+                        if not w_is_insert_eff and not initially_pop_k:
+                            # H18: pure-WRITE on insertable. Need some
+                            # INSERT-effective i to precede w.
+                            delete_eff_tids = [m for (m, m_val) in writers
+                                               if m_val == DELETE_SENTINEL]
+                            insert_options = []
+                            for i in insert_eff_k:
+                                if i == w:
+                                    continue
+                                sub = [pos[i] < pos[w]]
+                                for m in delete_eff_tids:
+                                    if m == i or m == w:
+                                        continue
+                                    sub.append(z3.Or(pos[m] <= pos[i],
+                                                     pos[m] >= pos[w]))
+                                insert_options.append(z3.And(*sub))
+                            if not insert_options:
+                                continue
+                            cond.append(z3.Or(*insert_options))
                         for (m, m_val) in writers:
                             if m == w:
                                 continue
@@ -472,7 +507,24 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                         # Non-matching pure-WRITE or INSERT-effective.
                         w_is_insert_eff = w in insert_eff_k
                         if not w_is_insert_eff and not initially_pop_k:
-                            continue
+                            # H18: pure-WRITE on insertable. WRITE only
+                            # takes effect under cross-tx INSERT-first.
+                            delete_eff_tids = [m for (m, m_val) in writers
+                                               if m_val == DELETE_SENTINEL]
+                            insert_options = []
+                            for i in insert_eff_k:
+                                if i == w:
+                                    continue
+                                sub = [pos[i] < pos[w]]
+                                for m in delete_eff_tids:
+                                    if m == i or m == w:
+                                        continue
+                                    sub.append(z3.Or(pos[m] <= pos[i],
+                                                     pos[m] >= pos[w]))
+                                insert_options.append(z3.And(*sub))
+                            if not insert_options:
+                                continue
+                            cond.append(z3.Or(*insert_options))
                         for (m, m_val) in writers:
                             if m == w:
                                 continue

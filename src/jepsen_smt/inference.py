@@ -73,13 +73,24 @@ def _op_write_value(op, k: int):
 
 def _tx_effective_state(sk: Skeleton, tid: int, key: int):
     """Compute tx `tid`'s effective committed state for `key` under PG
-    row-state semantics:
+    row-state semantics IN ISOLATION:
       - WRITE = UPDATE: no-op on absent row; sets value on present row.
       - INSERT: makes row present at inserted value.
       - DELETE: makes row absent (returns DELETE_SENTINEL).
     Returns the value the row holds after all ops, or None if the tx
-    didn't touch `key` (or all touches were no-ops). Per RED_TEAM_E13_ROUND6
-    finding 2 (cross-tx parallel of round-5's _own_preceding_write fix).
+    didn't touch `key` (or all touches were no-ops in isolation). Per
+    RED_TEAM_E13_ROUND6 finding 2 (cross-tx parallel of round-5's
+    _own_preceding_write fix).
+
+    Important: this is computed in isolation (the tx's view of the row
+    at its start). A pure WRITE on an *insertable* key returns None
+    here, because in isolation the row is absent and the WRITE no-ops.
+    But under cross-tx serial composition, if some INSERT-effective tx
+    commits before this tx, the WRITE IS effective. Use
+    `_tx_conditional_write_value` to detect such cross-tx-conditional
+    writers; the public helpers `_writers_of_key` and
+    `_writers_of_key_value` already include them. Per
+    RED_TEAM_H16_COUNTING_R3.md "bug B" / HYPOTHESES.md H18.
     """
     initial_present = _is_initially_populated(sk, key)
     present = initial_present
@@ -97,17 +108,91 @@ def _tx_effective_state(sk: Skeleton, tid: int, key: int):
     return last_change
 
 
+def _tx_conditional_write_value(sk: Skeleton, tid: int, key: int):
+    """Return the value of `tid`'s pure-WRITE on `key` whose effect is
+    cross-tx-conditional (only takes effect under serial orders where
+    some INSERT-effective writer precedes `tid`), or None if `tid` is
+    not such a writer.
+
+    A "pure-WRITE-on-insertable" writer is a tx that:
+      - has at least one WRITE of `key`,
+      - has no INSERT/DELETE of `key`,
+      - and `key` is *insertable* (i.e., not initially populated).
+
+    Such a tx's `_tx_effective_state` returns None (the WRITE no-ops in
+    isolation against the absent row), so `_writers_of_key` would
+    incorrectly drop it. The encoders need to know about it AND about
+    the precondition for its WRITE to take effect: `pos[some_inserter]
+    < pos[tid]` (or `commit[some_inserter] < commit[tid]` for SI).
+
+    Per RED_TEAM_H16_COUNTING_R3.md "bug B" / HYPOTHESES.md H18.
+    """
+    if _is_initially_populated(sk, key):
+        return None  # row always present; WRITE not conditional
+    last_write = None
+    for op in sk.transactions[tid].ops:
+        if op.kind == OpKind.INSERT and op.key == key:
+            return None  # has own INSERT; effective state already non-None
+        if op.kind == OpKind.DELETE and op.key == key:
+            return None  # has own DELETE; intra-tx absence is real
+        if op.kind == OpKind.WRITE and op.key == key:
+            last_write = op.value
+    return last_write
+
+
+def _insert_effective_set(sk: Skeleton, obs: Observation, key: int,
+                          exclude_tid: int) -> set[int]:
+    """Set of committed tx ids whose effective contribution to `key`
+    brings the row to a *present* state via INSERT. Mirrors the helper
+    of the same name in `counting.py`.
+
+    A pure WRITE on an insertable key is NOT insert-effective: the
+    WRITE doesn't bring an absent row back. Used by encoders to gate
+    the precondition for cross-tx-conditional pure-WRITE writers.
+
+    Per RED_TEAM_H16_COUNTING_R2.md Mutation E + RED_TEAM_H16_COUNTING_R3
+    "bug B" / HYPOTHESES.md H18.
+    """
+    out: set[int] = set()
+    for tid in range(sk.n_txns):
+        if tid == exclude_tid or obs.aborted.get(tid, False):
+            continue
+        if not any(op.kind == OpKind.INSERT and op.key == key
+                   for op in sk.transactions[tid].ops):
+            continue
+        eff = _tx_effective_state(sk, tid, key)
+        if eff is not None and eff != DELETE_SENTINEL:
+            out.add(tid)
+    return out
+
+
 def _writers_of_key_value(sk: Skeleton, obs: Observation, k: int, v: int):
     """Yield committed tx ids whose effective committed state for `k`
-    is `v` under PG row-state semantics. Per RED_TEAM_E13_ROUND6
-    finding 2: WRITE-on-absent-row is a no-op cross-tx as well as
-    intra-tx, so a tx with [w(k, x), delete(k), w(k, y)] effectively
-    DELETEs k, not writes y."""
+    is `v` under PG row-state semantics, including pure-WRITE writers
+    on insertable keys whose contribution is cross-tx-conditional.
+
+    Per RED_TEAM_E13_ROUND6 finding 2: WRITE-on-absent-row is a no-op
+    cross-tx as well as intra-tx for txs that DELETE the row first
+    intra-tx (a tx with [w(k, x), delete(k), w(k, y)] effectively
+    DELETEs k, not writes y).
+
+    Per RED_TEAM_H16_COUNTING_R3 / H18: a pure-WRITE-only tx on an
+    insertable key is also yielded (its effective state in isolation is
+    None but cross-tx an INSERT-effective writer can make its WRITE
+    take effect). The encoder is responsible for adding the
+    `pos[some_inserter] < pos[this_writer]` precondition when it uses
+    such a writer as a read source.
+    """
     for tid in range(sk.n_txns):
         if obs.aborted.get(tid, False):
             continue
         effective = _tx_effective_state(sk, tid, k)
         if effective is not None and effective == v:
+            yield tid
+            continue
+        # H18 fix: pure-WRITE-on-insertable writer.
+        cond_v = _tx_conditional_write_value(sk, tid, k)
+        if cond_v is not None and cond_v == v:
             yield tid
 
 
@@ -175,13 +260,30 @@ def _writers_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
     in a way that produced an observable end-state), excluding
     `exclude_tid`. Effective state is computed under PG row-state
     semantics — WRITE-on-absent is a no-op. Per RED_TEAM_E13_ROUND6
-    finding 2 (cross-tx parallel of round-5's _own_preceding_write)."""
+    finding 2 (cross-tx parallel of round-5's _own_preceding_write).
+
+    Per RED_TEAM_H16_COUNTING_R3 / HYPOTHESES.md H18: also yields
+    pure-WRITE-on-insertable writers, whose effective state in isolation
+    is None but which contribute their WRITE value cross-tx when an
+    INSERT-effective writer commits before them. Encoders must add the
+    precondition `pos[some_inserter] < pos[this_writer]` when using
+    such a writer as a source-of-read; the helper
+    `_insert_effective_set` identifies INSERT-effective writers, and a
+    pure-WRITE-on-insertable writer is precisely one that's in the
+    yielded set but NOT in the `_insert_effective_set` (and the key is
+    not initially populated).
+    """
     for tid in range(sk.n_txns):
         if tid == exclude_tid or obs.aborted.get(tid, False):
             continue
         effective = _tx_effective_state(sk, tid, key)
         if effective is not None:
             yield (tid, effective)
+            continue
+        # H18 fix: pure-WRITE-on-insertable writer.
+        cond_v = _tx_conditional_write_value(sk, tid, key)
+        if cond_v is not None:
+            yield (tid, cond_v)
 
 
 def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int):
@@ -319,6 +421,78 @@ def _is_initially_populated(sk: Skeleton, key: int) -> bool:
         op.kind == OpKind.INSERT and op.key == key
         for txn in sk.transactions for op in txn.ops
     )
+
+
+def _source_constraint_si(commit, start, j: int, j_is_insert_eff: bool,
+                           initially_pop: bool, writers_of_key, insert_eff,
+                           reader_tid: int):
+    """Build the SI constraint that committed writer `j` is the source-
+    of-read for reader at start[reader_tid]: j commits before snapshot,
+    no other writer of key in (j, snapshot), and — if j is a pure-WRITE-
+    on-insertable writer — some INSERT-effective writer commits before
+    j with no DELETE-effective writer between them. Returns a z3
+    expression (the conjunction of these constraints), or None if j
+    cannot be a source under PG row-state semantics on this key (e.g.
+    pure-WRITE-on-insertable but no INSERT-effective writer exists).
+
+    Per HYPOTHESES.md H18 / RED_TEAM_H16_COUNTING_R3 bug B."""
+    cond = [commit[j] < start[reader_tid]]
+    for (m, _val) in writers_of_key:
+        if m == j:
+            continue
+        cond.append(z3.Or(commit[m] <= commit[j],
+                          commit[m] >= start[reader_tid]))
+    if j_is_insert_eff or initially_pop:
+        return z3.And(*cond)
+    # Pure-WRITE-on-insertable: needs an INSERT-effective writer to
+    # precede j, with no DELETE-effective writer between (i, j).
+    insert_options = []
+    delete_eff = [m for (m, val) in writers_of_key
+                  if val == DELETE_SENTINEL]
+    for i in insert_eff:
+        if i == j:
+            continue
+        sub = [commit[i] < commit[j]]
+        for m in delete_eff:
+            if m == i or m == j:
+                continue
+            sub.append(z3.Or(commit[m] <= commit[i],
+                             commit[m] >= commit[j]))
+        insert_options.append(z3.And(*sub))
+    if not insert_options:
+        return None
+    cond.append(z3.Or(*insert_options))
+    return z3.And(*cond)
+
+
+def _source_constraint_ser(pos, j: int, j_is_insert_eff: bool,
+                            initially_pop: bool, writers_of_key, insert_eff,
+                            reader_tid: int):
+    """SER analog of `_source_constraint_si` (uses `pos[]` instead of
+    start/commit). Per HYPOTHESES.md H18."""
+    cond = [pos[j] < pos[reader_tid]]
+    for (m, _val) in writers_of_key:
+        if m == j:
+            continue
+        cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[reader_tid]))
+    if j_is_insert_eff or initially_pop:
+        return z3.And(*cond)
+    insert_options = []
+    delete_eff = [m for (m, val) in writers_of_key
+                  if val == DELETE_SENTINEL]
+    for i in insert_eff:
+        if i == j:
+            continue
+        sub = [pos[i] < pos[j]]
+        for m in delete_eff:
+            if m == i or m == j:
+                continue
+            sub.append(z3.Or(pos[m] <= pos[i], pos[m] >= pos[j]))
+        insert_options.append(z3.And(*sub))
+    if not insert_options:
+        return None
+    cond.append(z3.Or(*insert_options))
+    return z3.And(*cond)
 
 
 def _full_key_universe(sk: Skeleton, obs: Observation, tid: int, op_idx: int,
@@ -662,29 +836,37 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                             f"predicate_read in tx {tid} op {op_idx}: "
                             f"key {k} observed value {v_obs} but no committed "
                             f"writer of that value (SI)")
+                    insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+                    initially_pop_k = _is_initially_populated(sk, k)
                     options = []
                     for (j, _) in matching:
-                        cond = [commit[j] < start[tid]]
-                        for (m, _val) in writers:
-                            if m == j:
-                                continue
-                            cond.append(z3.Or(commit[m] <= commit[j],
-                                              commit[m] >= start[tid]))
-                        options.append(z3.And(*cond))
+                        j_is_ie = j in insert_eff_k
+                        opt = _source_constraint_si(
+                            commit, start, j, j_is_ie, initially_pop_k,
+                            writers, insert_eff_k, tid)
+                        if opt is not None:
+                            options.append(opt)
+                    if not options:
+                        return False, (
+                            f"predicate_read in tx {tid} op {op_idx}: "
+                            f"key {k}={v_obs} no PG-row-state model (SI)")
                     s.add(z3.Or(*options))
             else:
                 # k not in S: visible value of k at snapshot doesn't match P.
                 # OR k is unborn at the snapshot (insertable keys only).
                 non_matching_options = []
+                insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+                initially_pop_k = _is_initially_populated(sk, k)
                 # Option: key was unborn at the reader's snapshot (no
-                # inserter commits before start[tid]). Only applies to
-                # insertable keys — initially-populated keys always exist.
-                if not _is_initially_populated(sk, k):
-                    inserters = list(_inserters_of_key(sk, obs, k, tid))
-                    cond = [commit[ins] >= start[tid] for ins in inserters]
+                # INSERT-effective writer commits before start[tid]).
+                # Only applies to insertable keys — initially-populated
+                # keys always exist. H18: pure-WRITE writers don't bring
+                # the row into existence, so "unborn" = no insert_eff.
+                if not initially_pop_k:
+                    cond = [commit[ins] >= start[tid] for ins in insert_eff_k]
                     non_matching_options.append(
                         z3.And(*cond) if cond else z3.BoolVal(True))
-                if _is_initially_populated(sk, k) \
+                if initially_pop_k \
                         and not predicate_matches(op.predicate, k, 0):
                     # Visible value is 0 (no committed writer before snapshot).
                     cond = []
@@ -701,13 +883,26 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     is_delete = (w_val == DELETE_SENTINEL)
                     if not is_delete and predicate_matches(op.predicate, k, w_val):
                         continue
-                    cond = [commit[w_tid] < start[tid]]
-                    for (m, _) in writers:
-                        if m == w_tid:
-                            continue
-                        cond.append(z3.Or(commit[m] <= commit[w_tid],
-                                          commit[m] >= start[tid]))
-                    non_matching_options.append(z3.And(*cond))
+                    if is_delete:
+                        # DELETE option: w_tid commits before reader, no
+                        # INSERT-effective writer between (Bug A fix mirror).
+                        cond = [commit[w_tid] < start[tid]]
+                        for m in insert_eff_k:
+                            if m == w_tid:
+                                continue
+                            cond.append(z3.Or(commit[m] <= commit[w_tid],
+                                              commit[m] >= start[tid]))
+                        non_matching_options.append(z3.And(*cond))
+                    else:
+                        # Non-matching writer: source-of-read style
+                        # constraint, with H18 precondition for pure-WRITE
+                        # on insertable.
+                        w_is_ie = w_tid in insert_eff_k
+                        opt = _source_constraint_si(
+                            commit, start, w_tid, w_is_ie, initially_pop_k,
+                            writers, insert_eff_k, tid)
+                        if opt is not None:
+                            non_matching_options.append(opt)
                 if not non_matching_options:
                     return False, (
                         f"predicate_read in tx {tid} op {op_idx}: "
@@ -737,16 +932,22 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 s.add(z3.BoolVal(False))
                 continue
             writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            insert_eff_k = _insert_effective_set(sk, obs, op.key, tid)
             options = []
+            # "Key was unborn at the reader's snapshot" (insertable only).
+            # H18: pure-WRITE writers don't bring the row to existence —
+            # only INSERT-effective writers do.
             if not _is_initially_populated(sk, op.key):
-                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
-                cond = [commit[ins] >= start[tid] for ins in inserters]
+                cond = [commit[ins] >= start[tid] for ins in insert_eff_k]
                 options.append(z3.And(*cond) if cond else z3.BoolVal(True))
+            # DELETE-effective writer commits before reader, with no
+            # INSERT-effective writer between (Bug A fix: pure-WRITE
+            # writers between are no-ops on the absent row).
             for (w_tid, w_val) in writers_of_key:
                 if w_val != DELETE_SENTINEL:
                     continue
                 cond = [commit[w_tid] < start[tid]]
-                for (m, _val) in writers_of_key:
+                for m in insert_eff_k:
                     if m == w_tid:
                         continue
                     cond.append(z3.Or(commit[m] <= commit[w_tid],
@@ -772,7 +973,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         # Use the helper that includes INSERT and DELETE writers, per
         # RED_TEAM_INSERT_DELETE recommendation 1.
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
-        if v == 0 and _is_initially_populated(sk, op.key):
+        insert_eff_k = _insert_effective_set(sk, obs, op.key, tid)
+        initially_pop_k = _is_initially_populated(sk, op.key)
+        if v == 0 and initially_pop_k:
             # Initial 0 on a populated key: no committed writer with
             # non-zero value commits before start[tid].
             forbids = []
@@ -786,7 +989,9 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             # and no other writer with a different value of op.key commits
             # between that one and start[tid]. For v=0 on an insertable
             # key, the writer must be an inserter of 0 (per
-            # RED_TEAM_E13_ROUND8 finding 1).
+            # RED_TEAM_E13_ROUND8 finding 1). H18: pure-WRITE writers on
+            # insertable keys must additionally have an INSERT-effective
+            # writer commit before them.
             origin_options = []
             matching = [(j, val) for (j, val) in writers_of_key if val == v]
             if not matching:
@@ -794,15 +999,17 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     f"read({op.key})={v} by tx {tid} op {op_idx}: "
                     f"no committed writer of that value (SI)")
             for j, _ in matching:
-                # j commits before tid starts AND no other writer of
-                # op.key commits between j and tid's start.
-                cond = [commit[j] < start[tid]]
-                for (m, _val) in writers_of_key:
-                    if m == j:
-                        continue
-                    cond.append(z3.Or(commit[m] <= commit[j],
-                                      commit[m] >= start[tid]))
-                origin_options.append(z3.And(*cond))
+                j_is_ie = j in insert_eff_k
+                opt = _source_constraint_si(
+                    commit, start, j, j_is_ie, initially_pop_k,
+                    writers_of_key, insert_eff_k, tid)
+                if opt is not None:
+                    origin_options.append(opt)
+            if not origin_options:
+                return False, (
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"writer of value exists but no PG-row-state model "
+                    f"makes it effective (SI)")
             s.add(z3.Or(*origin_options))
 
     r = s.check()
@@ -854,16 +1061,20 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 s.add(z3.BoolVal(False))
                 continue
             writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            insert_eff_k = _insert_effective_set(sk, obs, op.key, tid)
             options = []
+            # H18: pure-WRITE writers don't bring the row to existence —
+            # only INSERT-effective writers do.
             if not _is_initially_populated(sk, op.key):
-                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
-                cond = [pos[ins] >= pos[tid] for ins in inserters]
+                cond = [pos[ins] >= pos[tid] for ins in insert_eff_k]
                 options.append(z3.And(*cond) if cond else z3.BoolVal(True))
+            # DELETE-effective writer commits before reader, with no
+            # INSERT-effective writer between (Bug A fix).
             for (w_tid, w_val) in writers_of_key:
                 if w_val != DELETE_SENTINEL:
                     continue
                 cond = [pos[w_tid] < pos[tid]]
-                for (m, _val) in writers_of_key:
+                for m in insert_eff_k:
                     if m == w_tid:
                         continue
                     cond.append(z3.Or(pos[m] <= pos[w_tid], pos[m] >= pos[tid]))
@@ -882,15 +1093,19 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             continue
 
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+        insert_eff_k = _insert_effective_set(sk, obs, op.key, tid)
+        initially_pop_k = _is_initially_populated(sk, op.key)
 
-        if v == 0 and _is_initially_populated(sk, op.key):
+        if v == 0 and initially_pop_k:
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
                        if val not in (None, 0)]
             if forbids:
                 s.add(z3.And(*forbids))
         else:
             # For v=0 on insertable key, the writer must be an inserter of
-            # 0 (per RED_TEAM_E13_ROUND8 finding 1).
+            # 0 (per RED_TEAM_E13_ROUND8 finding 1). H18: pure-WRITE
+            # writers on insertable keys must additionally have an
+            # INSERT-effective writer precede them.
             matching = [j for (j, val) in writers_of_key if val == v]
             if not matching:
                 return False, (
@@ -898,12 +1113,17 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     f"no committed writer (SER)")
             options = []
             for j in matching:
-                cond = [pos[j] < pos[tid]]
-                for (m, _val) in writers_of_key:
-                    if m == j:
-                        continue
-                    cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
-                options.append(z3.And(*cond))
+                j_is_ie = j in insert_eff_k
+                opt = _source_constraint_ser(
+                    pos, j, j_is_ie, initially_pop_k,
+                    writers_of_key, insert_eff_k, tid)
+                if opt is not None:
+                    options.append(opt)
+            if not options:
+                return False, (
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"writer of value exists but no PG-row-state model "
+                    f"makes it effective (SER)")
             s.add(z3.Or(*options))
 
     # Predicate-read constraints under SER: same logic as SI but using
@@ -973,31 +1193,42 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                         s.add(z3.And(*forbids))
                 else:
                     # v=0 on insertable key: writer must be an inserter
-                    # of 0 (per RED_TEAM_E13_ROUND8 finding 1).
+                    # of 0 (per RED_TEAM_E13_ROUND8 finding 1). H18:
+                    # pure-WRITE writers on insertable keys must
+                    # additionally have an INSERT-effective writer
+                    # precede them.
                     matching = [(w, val) for (w, val) in writers if val == v_obs]
                     if not matching:
                         return False, (
                             f"predicate_read tx {tid} op {op_idx}: key {k} "
                             f"observed {v_obs} but no committed writer (SER)")
+                    insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+                    initially_pop_k = _is_initially_populated(sk, k)
                     options = []
                     for (w, _) in matching:
-                        cond = [pos[w] < pos[tid]]
-                        for (m, _val) in writers:
-                            if m == w:
-                                continue
-                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
-                        options.append(z3.And(*cond))
+                        w_is_ie = w in insert_eff_k
+                        opt = _source_constraint_ser(
+                            pos, w, w_is_ie, initially_pop_k,
+                            writers, insert_eff_k, tid)
+                        if opt is not None:
+                            options.append(opt)
+                    if not options:
+                        return False, (
+                            f"predicate_read tx {tid} op {op_idx}: "
+                            f"key {k}={v_obs} no PG-row-state model (SER)")
                     s.add(z3.Or(*options))
             else:
                 non_matching_options = []
+                insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+                initially_pop_k = _is_initially_populated(sk, k)
                 # Unborn option: insertable key not yet inserted in the
-                # serial order before tid.
-                if not _is_initially_populated(sk, k):
-                    inserters = list(_inserters_of_key(sk, obs, k, tid))
-                    cond = [pos[ins] >= pos[tid] for ins in inserters]
+                # serial order before tid. H18: only INSERT-effective
+                # writers bring the row to existence.
+                if not initially_pop_k:
+                    cond = [pos[ins] >= pos[tid] for ins in insert_eff_k]
                     non_matching_options.append(
                         z3.And(*cond) if cond else z3.BoolVal(True))
-                if _is_initially_populated(sk, k) \
+                if initially_pop_k \
                         and not predicate_matches(op.predicate, k, 0):
                     cond = [pos[w] >= pos[tid] for (w, val) in writers
                             if val not in (None, 0)]
@@ -1009,12 +1240,20 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                     is_delete = (val == DELETE_SENTINEL)
                     if not is_delete and predicate_matches(op.predicate, k, val):
                         continue
-                    cond = [pos[w] < pos[tid]]
-                    for (m, _) in writers:
-                        if m == w:
-                            continue
-                        cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
-                    non_matching_options.append(z3.And(*cond))
+                    if is_delete:
+                        cond = [pos[w] < pos[tid]]
+                        for m in insert_eff_k:
+                            if m == w:
+                                continue
+                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                        non_matching_options.append(z3.And(*cond))
+                    else:
+                        w_is_ie = w in insert_eff_k
+                        opt = _source_constraint_ser(
+                            pos, w, w_is_ie, initially_pop_k,
+                            writers, insert_eff_k, tid)
+                        if opt is not None:
+                            non_matching_options.append(opt)
                 if not non_matching_options:
                     return False, (
                         f"predicate_read tx {tid} op {op_idx}: key {k} "
@@ -1079,16 +1318,20 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                 s.add(z3.BoolVal(False))
                 continue
             writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            insert_eff_k = _insert_effective_set(sk, obs, op.key, tid)
             options = []
+            # H18: pure-WRITE writers don't bring the row to existence —
+            # only INSERT-effective writers do.
             if not _is_initially_populated(sk, op.key):
-                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
-                cond = [pos[ins] >= pos[tid] for ins in inserters]
+                cond = [pos[ins] >= pos[tid] for ins in insert_eff_k]
                 options.append(z3.And(*cond) if cond else z3.BoolVal(True))
+            # DELETE-effective writer commits before reader, with no
+            # INSERT-effective writer between (Bug A fix).
             for (w_tid, w_val) in writers_of_key:
                 if w_val != DELETE_SENTINEL:
                     continue
                 cond = [pos[w_tid] < pos[tid]]
-                for (m, _val) in writers_of_key:
+                for m in insert_eff_k:
                     if m == w_tid:
                         continue
                     cond.append(z3.Or(pos[m] <= pos[w_tid], pos[m] >= pos[tid]))
@@ -1109,14 +1352,18 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         # Use the helper that includes INSERT and DELETE writers (per
         # RED_TEAM_INSERT_DELETE recommendation 1).
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
-        if v == 0 and _is_initially_populated(sk, op.key):
+        insert_eff_k = _insert_effective_set(sk, obs, op.key, tid)
+        initially_pop_k = _is_initially_populated(sk, op.key)
+        if v == 0 and initially_pop_k:
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
                        if val not in (None, 0)]
             if forbids:
                 s.add(z3.And(*forbids))
         else:
             # v=0 on insertable key: writer must be an inserter of 0
-            # (per RED_TEAM_E13_ROUND8 finding 1).
+            # (per RED_TEAM_E13_ROUND8 finding 1). H18: pure-WRITE
+            # writers on insertable keys must additionally have an
+            # INSERT-effective writer precede them.
             matching = [j for (j, val) in writers_of_key if val == v]
             if not matching:
                 return False, (
@@ -1124,12 +1371,17 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                     f"no committed writer (strict-SER)")
             options = []
             for j in matching:
-                cond = [pos[j] < pos[tid]]
-                for (m, _val) in writers_of_key:
-                    if m == j:
-                        continue
-                    cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
-                options.append(z3.And(*cond))
+                j_is_ie = j in insert_eff_k
+                opt = _source_constraint_ser(
+                    pos, j, j_is_ie, initially_pop_k,
+                    writers_of_key, insert_eff_k, tid)
+                if opt is not None:
+                    options.append(opt)
+            if not options:
+                return False, (
+                    f"read({op.key})={v} by tx {tid} op {op_idx}: "
+                    f"writer of value exists but no PG-row-state model "
+                    f"makes it effective (strict-SER)")
             s.add(z3.Or(*options))
 
     # Predicate-read constraints (mirrors check_ser). RYOW per
@@ -1195,29 +1447,41 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                         s.add(z3.And(*forbids))
                 else:
                     # v=0 on insertable key: writer must be an inserter
-                    # of 0 (per RED_TEAM_E13_ROUND8 finding 1).
+                    # of 0 (per RED_TEAM_E13_ROUND8 finding 1). H18:
+                    # pure-WRITE writers on insertable keys must
+                    # additionally have an INSERT-effective writer
+                    # precede them.
                     matching = [(w, val) for (w, val) in writers if val == v_obs]
                     if not matching:
                         return False, (
                             f"predicate_read tx {tid} op {op_idx}: key {k} "
                             f"observed {v_obs} but no committed writer (strict-SER)")
+                    insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+                    initially_pop_k = _is_initially_populated(sk, k)
                     options = []
                     for (w, _) in matching:
-                        cond = [pos[w] < pos[tid]]
-                        for (m, _val) in writers:
-                            if m == w:
-                                continue
-                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
-                        options.append(z3.And(*cond))
+                        w_is_ie = w in insert_eff_k
+                        opt = _source_constraint_ser(
+                            pos, w, w_is_ie, initially_pop_k,
+                            writers, insert_eff_k, tid)
+                        if opt is not None:
+                            options.append(opt)
+                    if not options:
+                        return False, (
+                            f"predicate_read tx {tid} op {op_idx}: "
+                            f"key {k}={v_obs} no PG-row-state model (strict-SER)")
                     s.add(z3.Or(*options))
             else:
                 non_matching_options = []
-                if not _is_initially_populated(sk, k):
-                    inserters = list(_inserters_of_key(sk, obs, k, tid))
-                    cond = [pos[ins] >= pos[tid] for ins in inserters]
+                insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+                initially_pop_k = _is_initially_populated(sk, k)
+                # Unborn option: H18 — only INSERT-effective writers
+                # bring the row to existence.
+                if not initially_pop_k:
+                    cond = [pos[ins] >= pos[tid] for ins in insert_eff_k]
                     non_matching_options.append(
                         z3.And(*cond) if cond else z3.BoolVal(True))
-                if _is_initially_populated(sk, k) \
+                if initially_pop_k \
                         and not predicate_matches(op.predicate, k, 0):
                     cond = [pos[w] >= pos[tid] for (w, val) in writers
                             if val not in (None, 0)]
@@ -1229,12 +1493,20 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
                     is_delete = (val == DELETE_SENTINEL)
                     if not is_delete and predicate_matches(op.predicate, k, val):
                         continue
-                    cond = [pos[w] < pos[tid]]
-                    for (m, _) in writers:
-                        if m == w:
-                            continue
-                        cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
-                    non_matching_options.append(z3.And(*cond))
+                    if is_delete:
+                        cond = [pos[w] < pos[tid]]
+                        for m in insert_eff_k:
+                            if m == w:
+                                continue
+                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                        non_matching_options.append(z3.And(*cond))
+                    else:
+                        w_is_ie = w in insert_eff_k
+                        opt = _source_constraint_ser(
+                            pos, w, w_is_ie, initially_pop_k,
+                            writers, insert_eff_k, tid)
+                        if opt is not None:
+                            non_matching_options.append(opt)
                 if not non_matching_options:
                     return False, (
                         f"predicate_read tx {tid} op {op_idx}: key {k} "
