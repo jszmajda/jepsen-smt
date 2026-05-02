@@ -342,6 +342,54 @@ the latent duplicate-key bug in the property test (canonicalize rows
 before `dict(rows)` or use list-of-tuples); decide on the K=() guard
 (either treat as None or accept as legitimately-empty universe).
 
+### H18 — `_tx_effective_state` drops pure-WRITE writers on insertable keys, producing false-negatives in all four production checkers
+**Status:** OPEN — surfaced by Team B R3 red-team on 2026-05-02 as a side-finding while validating the H16 counting fix's "latent inference.py" claim.
+
+**Evidence (`RED_TEAM_H16_COUNTING_R3.md`):** `_writers_of_key` /
+`_tx_effective_state` in `src/jepsen_smt/inference.py` compute effective
+state per-tx-in-isolation. A pure-WRITE on an *insertable* key (a key
+some OTHER tx INSERTs) starts from `present=False` for the
+isolated-tx view; the WRITE is treated as a no-op (PG-UPDATE-on-absent
+semantics, R5/R6 fix); effective state stays `None` and the tx is
+never yielded as a writer. But under cross-tx serial ordering, if the
+INSERT-er commits BEFORE the pure-WRITE-er, the row IS present at the
+WRITE-er's pos and the WRITE produces value v.
+
+**Smallest witness:**
+```python
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2)]),     # pure WRITE on insertable key 0
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+obs = Observation(reads={(2, 0): 2}, ...)  # T2 reads 2
+
+# Brute-force: SER=1 (T0 < T1 < T2 is the unique satisfying order).
+# All 4 production checkers (check_rc, check_si, check_ser,
+# check_strict_ser) return False. classify() returns None.
+```
+
+The boundary corpus has 0/48 cases of this shape; the bug was hidden by
+selection bias. R3 red-team's brute-force-vs-encoder property test at
+N=5 surfaces additional under-counting of the same family.
+
+**Severity:** soundness gap — false-negatives on legitimate observations.
+More fundamental than the H17 cross-tx-DELETE class because it affects
+all four checkers and triggers on basic INSERT+pure-WRITE+matching-read
+patterns that real workloads emit.
+
+**Test:** fix `_tx_effective_state` to take a global view: a pure-WRITE
+on an insertable key contributes a (tid, value) entry conditional on
+"some committed inserter exists." Encoders then add the constraint
+`commit[inserter] < commit[writer]` (or pos[] equivalent) for the WRITE
+to be effective. Re-run boundary corpus + brute-force property test.
+
+**Related:** R3 red-team also confirmed Team B's R3-flagged Bug A
+(case 24 `check_strict_ser` returns False on WRITE-DELETE-WRITE-NULL
+where strict-SER is satisfiable under PG row-state). Bug A may share
+root cause with Bug B/H18 — both involve pure-WRITE-on-insertable
+semantics.
+
 ### H17 — E13's serial-order encoding admits DELETE-before-INSERT permutations cross-tx, a soundness gap relative to PG row-state semantics
 **Status:** OPEN — R2 fix attempt OVERTURNED by Team A R2 red-team (2026-05-02). Needs R3 narrowing.
 
@@ -650,6 +698,74 @@ Per-team Round 2 disposition:
 - **Team D** — ablation: fix docstring drift on `[:mod m t]` (F1), add
   audit cases for F3/F5 robustness probes, optionally add a small
   fuzzer-driven differential against the bridge.
+
+### Round 3 outcome (2026-05-02)
+
+All four E3 + R3 cycles complete; outputs merged onto main; boundary corpus
+51/51 post-merge. Net effect: R2 findings closed for all four teams, but
+Team B's R3 surfaced a more fundamental NEW bug (H18 below) that affects
+all four production checkers.
+
+Per-team R3 verdicts:
+- **Team A — H17 rework SURVIVES.** Three-part filter
+  (`_is_genuine_cross_tx_deleter`, `_is_genuine_cross_tx_inserter`,
+  `_ins_before_del_evidence`) closes all four R2 false-positive probes
+  (4b/7/9/11). Case 18 reverted to strict-ser without data-fitting (filter
+  produces empty pair set). Case 48 (original H17 wrinkle) still RC.
+  Boundary 51/51, lattice 0 inversions on 7,500×5, brute-force property
+  test 0 under-strict on 600 cases. R3 red-team minor finding: 2/4
+  "informational over-strict" cases at SER level are NOT cp-aligned —
+  filter 3's real-time evidence over-applies at SER/SI where real-time
+  shouldn't constrain. R4 candidate: gate filter 3 only at strict-SER.
+
+- **Team B — R3 fixes SUPPORTED, but spawns new H18.** All 4 R2 counting
+  disagreements closed by `_insert_effective_set` helper (PG row-state
+  cross-tx). Aborted-tx framing: `n_total = (n_committed)!`. Property
+  test widened to 96 assertions × 48 cases, all pass. Doc number 73→108
+  (verified by independent brute-force). **R3 red-team confirmed two
+  latent soundness findings in `inference.py` itself:**
+  - **Bug A** (case 24): `check_strict_ser` returns False on
+    WRITE-DELETE-WRITE-NULL where strict-SER is satisfiable under PG
+    row-state. Latent false-negative.
+  - **Bug B** (NEW, more fundamental): `_writers_of_key` /
+    `_tx_effective_state` drop pure-WRITE writers on insertable keys.
+    Smallest witness: `T0 INSERT(0,1); T1 WRITE(0,2); T2 r(0)=2`.
+    Brute-force says SER=1; ALL FOUR production checkers return False.
+    See H18.
+
+- **Team C — R3 cleanup SURVIVES.** All three R2 minor findings
+  (HYPOTHESES.md mislabel, dup-key bug in property test, K=() bypass)
+  closed. Detection-power confirmed; corrected labels match codebase;
+  29 in-scope corpus + 5 regressions all pass. Residual observation:
+  `dict(rows)` patterns exist in `inference.py` (4 sites) and
+  `counting.py` (2 sites) — out of H15 scope but worth a future
+  cross-cutting audit.
+
+- **Team D — R3 fixes MOSTLY SUPPORTED.** F1 lint guard, F3 harness
+  validation, F4 honest restatement, F5b docstring all land. Four minor
+  R3 weaknesses surfaced:
+  1. F1 lint regex-coupled to `(first pred-json)`; an arm using
+     `(nth pred-json 0)` bypasses (mutation MD).
+  2. F4 probe records exception-class drift in JSON but `lein run` exits
+     0 — records but doesn't fail.
+  3. F3 default-True validation introduces latent regression risk for
+     aborted-before-pr observations (no callers exercise it currently).
+  4. F4 docstring narrative is too broad (implies any same-(k,v) writes
+     trigger; empirically same-tx and failed-tx don't).
+
+Per-team Round 4 disposition:
+- **Team A — small fix (R4 optional).** Move H17 pair constraint to
+  strict-SER only (or gate filter 3 on "downstream observed read of the
+  row instance"). Closes the 2/4 over-strict cases.
+- **Team B — REWORK substantial.** Land H18 fix (`_tx_effective_state`
+  must yield pure-WRITE writers on insertable keys when an INSERT
+  appears in any committed tx for that key). Verify Bug A also fixed.
+  Add the 3-tx INSERT/WRITE/READ witness to boundary corpus. Raise
+  property test N_LIMIT to 5.
+- **Team C — CLOSED.** No more rounds unless something new surfaces.
+- **Team D — small cleanup (R4 optional).** Broaden F1 lint regex; make
+  F4 probe exit non-zero on drift; reconcile F3 default-True with
+  aborted-tx paths; tighten F4 docstring.
 
 ### Round 2 outcome (2026-05-02)
 
