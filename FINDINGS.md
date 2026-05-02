@@ -81,303 +81,463 @@ Empirical anchor (held into Chapter 3 unchanged):
 | PG-RR (SI) | 0 phantoms detected by either checker (correct) |
 | PG-RC | E13 vs cp: 2 disagreements remaining, both the documented value-phantom under `:all` |
 
-## Mapped boundaries
+The 13 sequential red-team rounds (`RED_TEAM_E13_ROUND1.md` through
+`ROUND13.md`) each found a substantive bug in the encoder until R13
+confirmed convergence. The 12 fixed bugs split:
 
-### Where E13 alone gives a verdict
+- **Real PG-fidelity gaps** (R2, R3, R5, R6): empty `in_set` SQL
+  (`predicate_to_sql(('in_set', _, ()))` emitted illegal `v IN ()`),
+  multi-write same-key MVCC last-wins, WRITE-after-own-DELETE no-op,
+  cross-tx W-D-W no-op.
+- **Adversarial-input hardening** (R7-R12): the encoder shouldn't
+  accept malformed observations even if real PG won't produce them.
+  Round 11's structural fix (replace per-key loops with
+  `_full_key_universe(sk, obs, tid, op_idx, observed_by_key)`) plus
+  R12's extension to cross-tx-touched keys retired the out-of-range
+  family in one shot.
+- **Mostly synthetic** (R1, R4): pre-string-sentinel collisions
+  retired by R6 (when `DELETE_SENTINEL` was migrated off integer `-1`).
 
-For predicates outside Elle's `closed-predicate` language —
-`neq`, `gt`, `lt`, `range`, `in_set` — the predicate-aware checker
-returns "unsupported" with reason "history contains a predicate
-not in closed-predicate's language." E13 handles these natively.
+Two property tests now serve as regression guards: lattice monotonicity
+(`accept(strict-SER) ⊆ accept(SER) ⊆ accept(SI) ⊆ accept(RC)` over
+random observations) and key-relabeling differential (an OOR-key-
+relabeling produces an identical verdict — catches "uniform inflation"
+bugs invisible to the lattice test).
 
-This is the *open-universe* / *arbitrary-predicate* territory
-described in Adya's thesis as PL-2L. E13 implements PL-2L; Elle
-does not (closed-predicate is a restricted subset).
-
-### Where E13 and `closed-predicate` agree
-
-On every translatable case in the boundary corpus *except one*,
-the two checkers return identical verdicts. Specifically:
-
-- Membership-change phantom (`eq` predicate, row leaves match set
-  due to value change): both return RC-only with `G-single`.
-- Multi-tx phantom (a third reader observes the same change): both
-  RC-only.
-- Read-only predicate workloads: both ser-band.
-- Different-predicate-same-tx (legitimately different sets, not a
-  phantom): both ser-band.
-- Mixed point + predicate read consistency: both ser-band.
-
-This is the *fair head-to-head* comparison the central thesis
-needed. When both approaches see the same evidence in their native
-form, they agree on the boundary.
-
-### Where E13 and `closed-predicate` disagree
-
-**Value-change phantoms under a `:true` predicate.** Same physical
-history (T1 writes a key while T0 holds an open transaction); same
-predicate (`:true`, matches everything); two reads of the predicate
-in T0 return *different value-sets* (`{0: 0, 1: 0}` then
-`{0: 100, 1: 0}`).
-
-- E13: read-committed only. The two predicate reads' result-sets
-  differ, so SI's snapshot consistency is violated. Encoded
-  directly via per-key constraints.
-- `closed-predicate`: strict-serializable, no anomalies detected.
-
-The disagreement traces to a definitional difference:
-
-- `closed-predicate`'s phantom is *membership-based*: a row that
-  was in the match set is now absent, or vice versa. Implemented
-  via `pred-read-miss-cases` and the rw-graph's anti-dep
-  edges over key-version order.
-- E13's phantom is *value-based*: any difference in the (k, v)
-  result-set between two reads of the same predicate in the same
-  tx counts. This matches what SQL `SELECT *` returns to a
-  client — the actual rows, not just identity.
-
-**Adya's PL-2L semantics align with E13.** A single snapshot per
-tx (under SI) means all reads from that tx — including predicate
-reads — see the same database state. Two predicate reads of the
-same predicate must therefore return the same `(k, v)` rows. If
-the values differ, the snapshot was effectively re-evaluated,
-which is forbidden.
-
-So the value-phantom case is a genuine SI violation that
-`closed-predicate` doesn't catch. Both approaches are
-*self-consistent* per their own definitions, but E13's matches the
-formal semantics more tightly. In real DB use this matters:
-applications using `SELECT *` care about value changes, not just
-row presence.
-
-## What survived adversarial review (red-team scoreboard)
-
-The project's discipline: every claim is attacked by a
-context-free agent before being trusted. As of this writing:
-
-- 11 red-team reviews completed
-- All 11 materially changed the picture (overturns, weakenings,
-  bug surfacing)
-- 5 real bugs caught and fixed via this process:
-  1. Original "SMT-guided" framing was vacuous (Z3's verdict
-     thrown away in workload generation)
-  2. P3/P4 kill-verdicts on Tier-2 experiments were small-sample
-     / wrong-metric artifacts (overturned)
-  3. SQL injection in predicate-to-SQL builder (fixed via int
-     validation)
-  4. Phantom detector tuple-equality blind spot for
-     semantically-equal predicates (fixed via canonicalization)
-  5. Predicate reads ignored read-your-own-writes (fixed via
-     own-write short-circuit)
-
-## Performance
-
-Per-classifier latency on the 12-case boundary corpus:
-
-| Classifier | Total | Per case |
-|---|---|---|
-| **E13** (Z3 in-process) | **42 ms** | **3.5 ms** |
-| Elle (rw-reg + closed-pred + JVM startup) | 61.2 s | 5.1 s |
-
-Raw: E13 is 1449× faster. Amortizing the ~50s JVM startup over the 12
-cases (≈4.2s startup overhead per case), Elle's actual per-case
-classification is still ~900 ms vs E13's 3.5 ms — about **280×**.
-
-The constraint-solving encoding is tiny: per-tx integer variables for
-start, commit, and serial position; per-read constraints over those.
-Z3 dispatches in milliseconds. Graph-cycle detection has to compute
-SCCs and pattern-match against the named-anomaly catalog, even on
-histories with single-digit transactions.
-
-This is a meaningful side-finding but should be read with caveats:
-the boundary corpus has ≤3-tx histories. On larger histories Z3's
-encoding grows; Elle's graph algorithms have known polynomial bounds.
-The crossover point is empirical and unmeasured.
-
-## Where the value-vs-membership phantom distinction lives
-
-The E13-vs-closed-predicate disagreement is *intra-tx-specific*.
-Cross-tx tests confirm it:
-
-- T0 reads `:true` returning `{0:0, 1:0}`; T1 writes `key 0 = 100`,
-  commits; T2 reads `:true` returning `{0:100, 1:0}`. All three
-  classifiers (E13, rw-register, closed-predicate) say
-  strict-serializable — there's a clean serial order T0 < T1 < T2
-  consistent with the observation.
-- Same physical history but T0's two reads (one before T1 commits,
-  one after) are within a single tx: E13 says read-committed (SI
-  violation, single-snapshot broken); closed-predicate says
-  strict-serializable.
-
-closed-predicate detects phantoms via the rw-graph (anti-dep edges
-from membership-change events). Within a single tx, two `:rp` ops
-don't generate cycle-graph edges between themselves — they're both
-"observations of the universe at the tx's read time," and the graph
-construction doesn't enforce that those observations agree.
-
-E13 enforces the agreement directly: under SI, every predicate read
-in tx i must reflect the snapshot at start[i], so the (k, v) pairs
-must match.
-
-This is a genuine PL-2L coverage gap that E13 fills.
-
-## E13's encoding, in one paragraph
-
-For each observation (skeleton + observed reads + predicate-read
-result sets + commit/abort flags), E13 emits per-tx integer
-variables for `start_ts`, `commit_ts`, and `pos` (serial position),
-plus per-read constraints. SI: each read sees the most-recent
-committed write before the tx's snapshot point; predicate reads
-check, for every key in the universe, that the visible value
-either appears in the result set with matching predicate, or is
-absent and doesn't match. SER: same, but ordering by serial
-position. Strict-SER: SER plus real-time precedence on
-commit-before-start. RYOW: own-writes short-circuit external
-visibility. Each consistency model becomes a Z3 satisfiability
-query; the strongest passing model is the verdict. A `(k, v)`
-mismatch between two predicate reads of the same predicate in the
-same tx unsatisfies the SI snapshot constraint directly — the
+**E13's encoding, in one paragraph.** For each observation, E13 emits
+per-tx integer variables for `start_ts`, `commit_ts`, and `pos` (serial
+position), plus per-read constraints. SI: each read sees the most-
+recent committed write before the tx's snapshot point; predicate reads
+check, for every key in the universe, that the visible value either
+appears in the result set with matching predicate, or is absent and
+doesn't match. SER: same, but ordering by serial position. Strict-SER:
+SER plus real-time precedence on commit-before-start. RYOW: own-writes
+short-circuit external visibility. Each consistency model becomes a Z3
+satisfiability query; the strongest passing model is the verdict. A
+`(k, v)` mismatch between two predicate reads of the same predicate in
+the same tx unsatisfies the SI snapshot constraint directly — the
 value-phantom case.
 
-## The 13-round red-team arc
+**Three documented divergences with Elle remain from this chapter:**
 
-After the initial INSERT/DELETE work landed, the team ran 13
-sequential red-team rounds against E13. Each round attacked the
-encoder from a different angle (random fuzzing, hand-crafted
-adversarial observations, side-by-side encoder asymmetry audits,
-property tests). The first 12 rounds each found at least one
-substantive bug; round 13 confirmed convergence.
-
-| Round | Bug class | Practical impact |
-|------|-----------|------------------|
-| R1  | pred-read encoder skipped DELETE writers when `predicate_matches(pred, k, -1)` matched | Mostly synthetic |
-| R2  | `predicate_to_sql(('in_set', _, ()))` emitted illegal `v IN ()` | Real (would fail any empty-in_set workload) |
-| R3  | `_writers_of_key` returned the FIRST write per tx, not the LAST (MVCC last-wins) | Real PG behavior |
-| R4  | own-DELETE pred-read DELETE_SENTINEL leaked through `predicate_matches` | Mostly synthetic |
-| R5  | `_own_preceding_write` didn't model PG's UPDATE-no-op-on-absent-row | Real PG behavior |
-| R6  | `DELETE_SENTINEL = -1` collided with user value `-1`; cross-tx W-D-W no-op | Real PG behavior |
-| R7  | SI/SER/strict-SER pred-read encoders missed `predicate_matches` on observed rows | Synthetic |
-| R8  | `v == 0` on insertable key without committed v=0 inserter accepted | Synthetic |
-| R9  | `check_rc` missed Read-Your-Own-Writes enforcement | Synthetic, but a real SUT could expose it |
-| R10 | SI/SER/strict-SER pred-read iterated `range(n_keys)`, missed OOR rows | Synthetic |
-| R11 | Same family, OOR for own-write keys → structural fix unifying iteration | Synthetic |
-| R12 | Cross-tx OOR keys still missing from the unified universe (uniform-inflation) | Synthetic |
-| R13 | **No new bug.** Lattice property test + key-relabeling differential pass at 10 000+ cases each. | Convergence confirmed |
-
-The structural fix in round 11 (replace per-key loops with
-`_full_key_universe(sk, obs, tid, op_idx, observed_by_key)`) plus
-round 12's extension to cross-tx-touched keys retired the OOR
-family in one shot.
-
-Two property tests now serve as regression guards:
-
-- `scripts/e13_lattice_property.py` — asserts `accept(strict-SER) ⊆
-  accept(SER) ⊆ accept(SI) ⊆ accept(RC)` over random observations.
-  Catches "RC catches but stronger model accepts" inversions
-  (rounds 7-11).
-- `scripts/e13_relabel_differential.py` — asserts that an
-  OOR-key-relabeling produces an identical verdict over random
-  observations. Catches "uniform inflation" bugs invisible to the
-  lattice test (round 12).
-
-Boundary corpus expanded from 12 → 47 cases over the loop, each
-new case locking in a specific round's witness.
-
-## Practical-impact taxonomy
-
-The 12 bugs split cleanly into three categories per round 10's
-analysis:
-
-- **Real PG behavior (P)**: bugs that a real PG harness can produce
-  organically. Empty `in_set` SQL (R2), multi-write same-key MVCC
-  (R3), WRITE-after-own-DELETE no-op (R5), cross-tx W-D-W no-op
-  (R6). These are genuine soundness gaps against correct PG behavior.
-- **Mostly synthetic (M)**: required pre-string-sentinel collisions
-  that the round-6 fix retired. R1, R4.
-- **Synthetic-only (S)**: only reachable via malformed observations
-  or hostile user-constructed skeletons. R7, R8, R9, R10, R11, R12.
-  Real PG won't produce these observations under correct SUT
-  behavior, but the encoder shouldn't accept them either.
-
-So most of the rounds-7-12 work was adversarial-input hardening
-rather than soundness gaps against well-behaved SUTs. The R2-R6
-fixes are the load-bearing PG-fidelity work.
-
-## Documented divergences with Elle
-
-After 13 rounds and the property tests, three classes of
-disagreement with Elle remain:
-
-1. **Value-phantom under `:all`.** Two predicate reads of `:all` in
-   the same tx return different `(k, v)` pairs (a value changed).
+1. **Value-phantom under `:true`.** Two predicate reads of `:true`
+   in the same tx return different `(k, v)` pairs (a value changed).
    E13 says read-committed (Adya PL-2L: snapshot must be consistent
    per-tx). cp says strict-serializable (membership-only phantom
    detection). Both internally consistent; E13 follows the textbook
-   formalism more tightly.
-
-2. **Lost-row anomaly.** `r(k) = NULL` after a committed
-   `w(k, 100)` on an initially-populated key. E13 says `(none)`
-   (impossible under any consistency model). Elle's both checkers
-   say `serializable` (treat NULL more permissively). E13 is
-   stricter against malformed observations.
-
+   formalism more tightly. Real-world significance: applications
+   using `SELECT *` care about value changes, not just row presence.
+2. **Lost-row anomaly.** `r(k) = NULL` after a committed `w(k, 100)`
+   on an initially-populated key. E13 says `(none)`; Elle says
+   serializable. E13 is stricter against malformed observations.
 3. **Intra-tx WRITE-after-DELETE.** `delete(k), w(k, v')` chains.
-   E13 (post-R5) follows PG-UPDATE-no-op semantics; Elle's
-   abstract Adya-WRITE always succeeds. Different models, both
-   internally consistent. E13 matches the SUT we're testing.
+   E13 (post-R5) follows PG-UPDATE-no-op semantics; Elle's abstract
+   Adya-WRITE always succeeds.
+
+**Performance side-finding (small histories).** Per-classifier latency
+on the 12-case version of the corpus: E13 42 ms total / 3.5 ms per
+case; Elle 61.2 s total / 5.1 s per case. Amortizing JVM startup,
+~280× per-case. Caveats: histories ≤3 tx; Z3's encoding grows with
+`n_keys × n_txns × ops_per_tx`; Elle's graph algorithms have known
+polynomial bounds; the crossover point is unmeasured.
+
+### Chapter 2 — Pivot to ghost-family framing
+
+Two cumulative reviews — `CRITIQUE_E13.md` (devil's advocate against
+the central thesis) and `REPORT_E13.md` (post-mortem on what we
+actually built) — clarified that twelve of the 13 R-rounds had been
+*debugging the implementation against its own design intent* rather
+than producing new evidence for the central "set theory beats graph
+algorithms" claim. Z3 returns SAT iff a valid serial order exists,
+which is equivalent to "DSG is acyclic" — same information, different
+encoding. The "open-universe predicates" differentiator is a property
+of Elle's `closed-predicate` *bridge translator*, not its algorithm.
+
+Aphyr's bugbash 2026 brief "Paranormal Forms" — published mid-project
+— named the problem we'd built substrate for: predicate-bearing
+histories don't determine a single DSG. They determine a *family* of
+DSGs parameterized by invisible-version assignments. Elle handles a
+closed-world subset by enumeration; the open case (predicates that
+imply the existence of unseen rows) is wide open. E13's existing SMT
+encoding is, accidentally, a symbolic family representation.
+
+The hypothesis register expanded with H11-H18:
+
+- **H11**: predicate-coverage advance — E13 handles open-universe
+  predicates that cp's translator returns `unsupported` for.
+- **H12**: GhostFamily API — expose forced versions, free versions,
+  per-isolation-level decomposition.
+- **H13**: forced-version inferences are themselves useful evidence
+  about a database's behavior.
+- **H14**: an experiment guider can use the GhostFamily to propose
+  follow-up workloads whose execution maximally narrows the family.
+- **H14a**: probe ranker — Shannon-entropy-based information gain
+  ranking over candidate probes.
+- **H15**: set-theoretic algebra over predicate version-sets.
+- **H16**: model counting (#SMT) yields a practical isolation-
+  uncertainty measure.
+- **H17**: cross-tx INSERT/DELETE ordering soundness gap surfaced
+  during the H11 demo work.
+- **H18**: pure-WRITE on insertable keys producing false-negatives
+  in all four production checkers, surfaced by Team B's R3 audit.
+
+Round 1 of parallel team work (Teams A/B/C/D) attacked H11, H15, H16,
+H10 in isolation. Net effect: every team's claim survived in some
+form; three of four were materially weakened or partially overturned;
+H17 surfaced as a new soundness gap during Team A's work.
+
+### Chapter 3 — Three-phase guider build
+
+`PLAN_E13_GUIDER.md` structured the rest of the project as three
+sequential phases: substrate hardening (Phase 1), guider tier
+(Phase 2), wrap-up (Phase 3). Every claim went through an
+**experimenter → red-teamer** turn; the orchestrator (`HYPOTHESES.md`
+maintainer + dispatch) merged or escalated based on red-team verdicts.
+
+#### Phase 1 — substrate hardening (Teams A/B/C/D, four rounds + R5 for Team B)
+
+Two further soundness gaps closed in the production encoder
+(`src/jepsen_smt/inference.py`):
+
+- **H17 (cross-tx INSERT/DELETE ordering).** R2 fix attempt
+  (`_insert_delete_pairs` Cartesian product) was overturned by the
+  red-team as over-strict: false positives on real PG histories
+  (probes 4b, 7, 9, 11). R3 narrowed to row-instance lifecycle
+  filtering. R3 was still over-strict at SER level on 2/4 cases;
+  R4 added a fourth filter `_has_downstream_observation` gating the
+  pair constraint on whether some downstream tx actually observed
+  the row instance. Final R4 verification: 56/56 boundary; lattice
+  0 inversions on 125,000 cases; brute-force 0 under-strict on 1,800
+  + 5,000 random cases (`RED_TEAM_H17_FIX_R4.md`).
+
+  An honest residual: the encoder rejects strict-SER on some real-time
+  shapes where cp accepts. Red-team analysis suggests this is
+  cp under-detection, not encoder over-strictness — but it's a
+  divergence either way, and we left it as a backlog item.
+
+- **H18 (pure-WRITE on insertable keys).** Team B's R3 surfaced this
+  as a side-finding while validating H16 counting: `_writers_of_key`
+  / `_tx_effective_state` dropped pure-WRITE writers on keys some
+  *other* tx INSERTs, producing false-negatives in all four production
+  checkers. Smallest witness:
+  ```python
+  T0=INSERT(0,1); T1=WRITE(0,2); T2=r(0)=2
+  ```
+  Brute-force says SER=1 (T0 < T1 < T2 is the unique order). Pre-fix
+  encoder returned False on all four levels. R4 fix attempt was
+  overturned (false brute-force claim, RC regression on aborted-
+  inserter, widened RYOW gap). R5 closed all three: propagated the
+  H18 precondition to `check_rc`, added `_own_preceding_write_
+  conditional` for reader-side RYOW, extended `_source_constraint_*`
+  for cross-tx pure-WRITE-on-initially-populated with DELETE-eff-no-op.
+  R5 red-team verified: 0 under-strict in 37,500 random cases at
+  unseen seeds; 0 under-strict in 4,000 N∈{6,7} stress cases; 12/12
+  hand-built adversarial witnesses (`RED_TEAM_H18_FIX_R5.md`).
+
+Team C closed at R3 (H15 predicate-VSet algebra fixes). Team D closed
+with backlog (H10 bridge faithfulness lint and harness validation).
+
+Boundary corpus: 58/58 post-Phase-1 merge.
+
+#### Phase 2 — guider tier (Team E, three rounds + rework)
+
+**Round 1: GhostFamily API (H12).** `src/jepsen_smt/ghost_family.py`
+exposes `extract_ghost_family(obs)` returning forced versions, free
+versions (bounded enumeration), per-isolation-level decomposition,
+family size, and unresolved positions. R1 returned PARTIAL with five
+findings; E1' rework closed all five. R1' verified detection-power on
+each fix and surfaced two carry-over limitations as known caveats: F2'
+(`_candidate_filter` undercounts RC phantom candidates) and F5'
+(partial-fill truncation can produce false-positive forced)
+(`RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md`). Cross-validation: 29/29
+boundary cases agree with `classify`.
+
+**Round 2: probe ranker (H14a).** `src/jepsen_smt/experiment_guider.py`
+implements three probe types and Shannon-entropy-based information-
+gain scoring:
+
+- **point-pin**: read a single free-position key. Maximum information
+  per probe; collapses one ghost dimension.
+- **predicate-split**: predicate query partitioning a free-set by a
+  half-plane.
+- **unresolved-point-pin**: targets `unresolved_versions` positions
+  where R1's bounded enumeration didn't resolve.
+
+R2 found three blocking issues: `attach_probe_to_skeleton` IndexError;
+mock-execute didn't match schedule semantics; "conservative under-
+promise" framing was wrong (estimate overshoots under correlated
+ghosts). E2' rework closed all three and added the
+`attach_probe_observation` companion helper. R2' verified all five fixes
+and surfaced the snapshot-alignment design constraint that R3 needed
+to address (`RED_TEAM_H14A_PROBE_RANKER_R2_PRIME.md`).
+
+**Round 3: end-to-end demo (H14).** `scripts/h14_aphyr_demo.py` —
+closed-loop against real PostgreSQL REPEATABLE READ. The Aphyr
+literal example uses `WHERE n % 2 = 0`; our predicate vocabulary lacks
+`mod`, so we approximated with `('range', 'v', 50, 100)`. E3 was
+PARTIAL — plumbing worked but the family didn't narrow under PG-RC.
+The experimenter diagnosed PG-RC's lack of snapshot constraints to
+propagate. R3 red-team accepted the diagnosis and demonstrated
+empirically that two changes close the loop: (1) switch to PG-RR (RC
+has no snapshot constraints to narrow with), (2) use retroactive-
+prepend as the merge step (reuses the existing
+`_modify_observation_with_ghost_pin`). E3' rework implemented both;
+R3' verified literally:
+
+```
+[iter 0] family_size=3, n_free=1, H=1.585 bits
+         consistent_with: PASS strict-ser, ser, SI, RC
+
+[iter 1] family_size=1, n_free=0, H=0.000 bits
+         convergence_reason=resolved, iterations=1
+```
+
+Both Z3 invocations and 2 PG calls per loop run confirmed
+(`RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`). The headline-case convergence
+is not a one-iteration fluke: a deliberately constructed 2-free-
+position workload iterates twice (`12 → 4 → 2` family sizes; `2 → 1
+→ 0` free positions, ≥50% collapse per round).
+
+The merge step is sound under counterfactual PG returns: a hypothetical
+`200` produces `family_size=2, n_free=0`; an `ABSENT` produces
+`family_size=0` (no consistent history); a contradictory `75` produces
+`family_size=0` with all four levels FAIL (an isolation violation
+report, not a narrowing — exactly the desired behavior).
+
+## Hypothesis status table
+
+Every hypothesis's current status with evidence reference. (`H_PRIME`
+= `_R1_PRIME`-style red-team rework reports.)
+
+| H  | Title                                                              | Status                              | Evidence                                                                 |
+|----|--------------------------------------------------------------------|-------------------------------------|--------------------------------------------------------------------------|
+| H0 | Set-theoretic SMT pushes past Elle on Adya inference               | WEAKENED → restated as H0'          | `CRITIQUE_E13.md`, `REPORT_E13.md`                                       |
+| H0'| E13 is type-correct Adya-with-PG-row-state oracle, info-equivalent | SUPPORTED                           | 47/47 + property tests (Chapter 1)                                       |
+| H1 | E13 sound (no false-positive consistent verdicts)                   | SUPPORTED                           | `RED_TEAM_E13_CORPUS.md`, lattice + brute-force                          |
+| H2 | E13 complete (no false-negative)                                    | SUPPORTED post-H18                  | property tests + Phase 1 H18 fix                                         |
+| H3 | E13 strictly more than `rw-register` on predicate workloads         | SUPPORTED                           | `RED_TEAM_PREDICATE_C.md`                                                |
+| H4 | E13 covers more predicate languages than `closed-predicate`         | SUPPORTED                           | `e13_boundary_map.py`                                                    |
+| H5 | E13 detects intra-tx value-change phantoms cp misses                | SUPPORTED                           | `:true` value-phantom case in boundary corpus                            |
+| H6 | E13 faster than Elle on small-medium histories                      | SUPPORTED with caveats              | `scripts/e13_perf_scaling.py`                                            |
+| H7 | INSERT/DELETE support handles true insert phantom                   | SUPPORTED                           | INSERT/DELETE rounds + boundary cases                                    |
+| H8 | Phantom-driving harness produces intra-tx phantoms on PG-RC         | SUPPORTED                           | `RED_TEAM_PHANTOM_HARNESS.md`                                            |
+| H9 | Larger generated corpus replicates findings                         | SUPPORTED                           | 120 diverse-corpus + 20,000+ property-test cases                         |
+| H10| cp bridge translation faithful                                      | SUPPORTED with caveats              | `RED_TEAM_H10_BRIDGE_R4.md`                                              |
+| H11| Predicate-coverage advance (open-universe predicates)               | SUPPORTED (restated from family)    | `RED_TEAM_H11_FAMILY.md`                                                 |
+| H12| GhostFamily first-class API                                          | SUPPORTED                           | `RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md`                                  |
+| H13| Forced-version inferences as evidence                                | OPEN (designed in but not exercised)| n/a                                                                       |
+| H14| Experiment guider end-to-end                                         | SUPPORTED end-to-end                | `RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`                                    |
+| H14a| Probe ranker (info-gain)                                            | SUPPORTED with named caveats        | `RED_TEAM_H14A_PROBE_RANKER_R2_PRIME.md`                                 |
+| H15| VSet predicate algebra                                               | PARTIALLY SUPPORTED                 | `RED_TEAM_H15_VSET_R3.md`                                                |
+| H16| Model counting / #SMT                                                | PARTIALLY SUPPORTED + restated      | `RED_TEAM_H16_COUNTING_R3.md`                                            |
+| H17| Cross-tx INSERT/DELETE ordering gap                                  | FIXED (R4)                          | `RED_TEAM_H17_FIX_R4.md`                                                 |
+| H18| Pure-WRITE on insertable keys                                        | FIXED (R5)                          | `RED_TEAM_H18_FIX_R5.md`                                                 |
+
+Retired (overturned-then-replaced): the original "20× SMT-guided
+generation speedup" became a 5× claim over a structurally-fair-random
+baseline; the original "27/30 anti-dep cycles E13 detects that Elle
+misses" became 24/30 with explicit framing about which cases are
+bridge gaps vs. structural Elle limitations.
+
+## End-to-end demo result (the headline number)
+
+`scripts/h14_aphyr_demo.py`, run against PostgreSQL 17.6 REPEATABLE
+READ on the live `jepsen_smt_redteam` database:
+
+- **Initial observation** (after running the seed schedule against PG):
+  ```
+  report_level: strict-serializable
+  forced (1):  snapshot of T0, key 0 -> 0
+  free (1):    snapshot of T0, key 2 -> {0, 200}
+  consistent_with: PASS strict-ser, ser, SI, RC
+  family_size (SER orders): 3
+  H = log2(3) = 1.585 bits
+  ```
+- **One probe iteration** (top-1 ranked probe = point-pin on (T0, k=2);
+  schedule snapshot-aligned with T0; PG returns `r(2) = 0` because
+  T2's commit hasn't propagated to T3's snapshot):
+  ```
+  forced (2):  snapshot of T0, key 0 -> 0
+               snapshot of T0, key 2 -> 0
+  free: (none)
+  family_size (SER orders): 1
+  H = log2(1) = 0.000 bits
+  convergence_reason: resolved
+  iterations executed: 1
+  ```
+
+Two PG calls per loop run (initial + probe). The probe runs against
+real PG with snapshot timing manually aligned to T0's first stmt; PG
+side-effects observed directly via `psql` confirmed T1 and T2's writes
+were committed (`{0:0, 1:75, 2:200}` in the `kv` table after the run).
+
+A 2-free-position adversarial case (4-tx workload where T0 has two
+unresolved snapshot positions) iterates twice, with each iteration
+collapsing one free position to forced (`free 2 → 1 → 0`,
+`family_size 12 → 4 → 2`, `H 3.585 → 2.000 → 1.000` bits). The
+≥50%-collapse-per-iteration criterion of H14 is met.
+
+## Documented limitations
+
+The headline result has caveats. Naming them honestly:
+
+1. **Bounded enumeration in the GhostFamily extractor.** `free_versions`
+   uses bounded value-space enumeration; the F5' carry-over from R1'
+   means partial-fill truncation can mis-attribute a position to
+   `forced` when the budget exhausts mid-enumeration. The F5 fix in
+   R1' surfaces the all-rejected case via `unresolved_versions`, but
+   programmatic consumers of `forced_at_level` / `free_at_level` don't
+   see partial-fill notes. Workaround: increase budget for production
+   use; for the demo workload the ghost spaces are small enough that
+   budget=50 is uncoverage-free.
+
+2. **Probe ranker's info-gain estimate is best-effort, not a lower
+   bound.** Under correlated ghosts or naive scheduling the estimate
+   can overshoot the actual entropy reduction (worked example in the
+   R2 docstring: 3-of-4 SER-consistent → expected delta 0.918 bits
+   vs. estimate 1.000 bits). The demo's "naive after-all" schedule
+   produces *negative* actual narrowing — the snapshot-aligned
+   schedule used in R3' is what makes the loop converge.
+
+3. **Snapshot-aligned scheduling is hand-coded for the demo.**
+   `attach_probe_with_snapshot_alignment` is correct for the
+   predicate-only T0 in the Aphyr workload; generalizing to T0s with
+   their own writes warrants re-verification. A future Phase would
+   need a planner that picks probe timing automatically based on
+   target-tx snapshot semantics.
+
+4. **PG-RR-only demo.** PG read-committed has no snapshot constraints
+   to propagate, so retroactive-prepend has nothing to narrow against.
+   The closed loop is demonstrated under PG-RR; PG-RC would require
+   either a different merge strategy (e.g., real-time edge inject) or
+   a richer probe vocabulary.
+
+5. **Aphyr's literal `mod` predicate is approximated by `range`.**
+   Vocabulary lacks `mod`. Structural shape is preserved; specific
+   arithmetic isn't. Closing this gap is a small extension to
+   `predicate_matches` and `predicate_to_sql` plus a Z3 modulo
+   constraint.
+
+6. **`_candidate_filter` (F2' carry-over) excludes RC-valid phantom
+   candidates from `per_level['read-committed']`.** A user querying
+   "what's free under RC?" gets a strict undercount of RC-valid
+   ghost candidates. Workaround: drop the filter at RC level (the F2'
+   recommendation), or query `consistent_with` directly. Demo-correct,
+   but per-level-honest only at SER and stronger.
+
+7. **Soundness is empirical.** Property tests (H17 brute-force,
+   H18 brute-force, lattice monotonicity, key-relabeling differential)
+   cover ~50,000 random cases plus 58 boundary cases; we do not have
+   a soundness proof.
+
+## What this means for the original question
+
+The hallway question — *can set theory go further than Elle's graph
+algorithms on the Adya inference problem?* — is honest to answer in
+two parts.
+
+**On its original ground (head-to-head DSG inference): no, not
+strictly.** Z3's "is some valid serial order satisfiable?" is the same
+question as Elle's "is the DSG acyclic?". The 13 R-rounds debugged the
+implementation against its own design intent (PG-fidelity gaps,
+adversarial-input hardening), not the central thesis. The "open-
+universe predicates" coverage advantage E13 has over `closed-predicate`
+is a property of cp's bridge translator, not its algorithm.
+
+**On the actually-useful ground (predicate-bearing observations as
+ghost families): yes, end-to-end against real PostgreSQL.** The
+constraint-based substrate naturally exposes the family of consistent
+"stories" implied by an open-universe observation. The set-theoretic
+machinery (predicate VSet algebra, ghost-family extraction, info-gain
+ranking) is what makes the family addressable as a first-class object.
+The closed loop converges on the headline workload in one iteration;
+on a 2-free-position adversarial case in two iterations. The narrowing
+comes from a real PG observation merged retroactively into the target
+tx via the existing encoder primitive.
+
+The honest reframing: *set-theoretic reasoning over predicate version-
+sets adds something, but the something is **family-of-consistent-stories
+characterization plus targeted narrowing**, not "smarter cycle detection
+on a single graph".* The new framing has working evidence; the original
+hallway framing did not, and we did not pretend otherwise.
 
 ## Open questions / next steps
 
-- **Bigger generated corpus.** 47 hand-built boundary cases + 120
-  diverse-corpus + 20 000+ property-test cases is enough for
-  convergence within the existing harness, but a Hermitage-style
-  curated corpus or a paper-grade benchmark would help externalize
-  these claims.
-- **Performance crossover.** E13's encoding scales with
-  `n_keys × n_txns × ops_per_tx`. Closed-predicate uses graph
+This is a weekend-scale PoC that grew through 13+5+5 rounds of
+adversarial review and a three-phase guider build. What would extend
+the work:
+
+- **Bigger generated corpora.** 58 boundary + 120 diverse-corpus +
+  ~50,000 random property-test cases is enough for convergence within
+  the existing harness, but a Hermitage-style curated corpus or a
+  paper-grade benchmark would help externalize these claims. The
+  guider's narrowing behavior on a 100-history corpus would let us
+  measure the average iteration-to-convergence and the frequency of
+  irreducible ambiguity.
+- **Performance crossover measurement.** E13's encoding scales with
+  `n_keys × n_txns × ops_per_tx`; closed-predicate uses graph
   algorithms with known polynomial bounds. The crossover point is
-  unmeasured.
-- **Bridge predicate translator.** ~88% of fuzzer cases hit
-  `cp = unsupported` because cp's translator only handles `:true`,
-  `[:= N]`, `[:mod M T]`, plus the round-5 canonicalization for
-  zero-width range / singleton in_set. Closing the gap further
-  would either require extending closed-predicate itself or running
-  predicate evaluation against a materialized version-set at the
-  bridge layer.
-- **Multi-clock / distributed extensions.** Out of scope for this
-  PoC; relevant for E12.
+  unmeasured at scale. An honest comparison at 50-100 transactions
+  would either substantiate or weaken the speedup claim from
+  Chapter 1.
+- **Richer probe types.** Current ranker has point-pin, predicate-
+  split, unresolved-point-pin. Missing: real-time edge inject
+  (a transaction whose `start_ns` lands in a specific window,
+  forcing strict-SER constraints excluding reorderings); multi-key
+  predicate probes that split orthogonal free dimensions.
+- **Predicate vocabulary extension.** Add `mod`, `like`, `in`-with-
+  parameter-binding. Aphyr's literal example becomes runnable
+  without `range` approximation.
+- **General snapshot-aligned scheduling.** Replace the hand-coded
+  alignment helper with a planner that derives probe timing from
+  target-tx snapshot semantics under whatever isolation level the
+  SUT runs at.
+- **Multi-clock distributed extension.** PLAN.md's E12 — Spanner-
+  style commit-wait timing — is the natural next ground for
+  ghost-family characterization beyond single-DB PostgreSQL.
+- **Soundness proof.** Empirical convergence is not formal soundness.
+  A pencil-and-paper proof that the encoder's accept-set is exactly
+  the textbook accept-set for each level would close the
+  property-test caveat permanently.
+- **`dict(rows)` cross-cutting audit.** Team C's R3 left a backlog
+  observation: 4 sites in `inference.py` and 2 in `counting.py` use
+  `dict(rows)` patterns that collapse duplicate-key entries. No
+  current corpus case hits the divergence, but a cross-cutting audit
+  would close the latent bug.
 
 ## Honest framing
 
-This is a weekend-scale PoC that grew through a 13-round red-team
-loop. The headline numbers are now backed by:
+Chapter 1's headline numbers were defensible but defended a question
+that had less in it than the original framing suggested. Chapters 2
+and 3 reframed honestly: built a substrate, hardened it, exposed the
+family, narrowed it, demonstrated the loop end-to-end. The final
+result is *less ambitious* than "set theory beats graph algorithms"
+and *more useful* than that framing implied. Predicate-bearing
+isolation observations are inherently families of stories; treating
+them as such — and narrowing them with targeted experiments against
+the real database — is a capability Elle does not currently offer,
+not because Elle's algorithms are wrong, but because Elle's `closed-
+predicate` does not expose the family as a first-class output.
 
-- **47 boundary corpus cases**, hand-built, each with textbook
-  verdict, including 12 cases that lock in specific red-team
-  witnesses.
-- **120 diverse-corpus cases** run end-to-end through PG-RR and
-  PG-RC, classified by all three oracles.
-- **10 000+ random cases** through each of two property tests
-  (lattice monotonicity + relabel differential), 0 violations.
-- **Round-by-round red-team writeups** (RED_TEAM_E13_ROUND1.md
-  through ROUND13.md) documenting every claim and counter-claim.
+Specifically, after the full arc:
 
-Specifically:
-
-- E13 47/47 textbook-correct on the boundary corpus.
+- E13 47/47 on the original boundary corpus; 58/58 after Phase 1
+  added the H17/H18 regression cases.
 - 0 cases where E13 is weaker than cp or rw-register across all
-  corpora and 20 000+ property-test runs.
-- The "open-universe arbitrary predicates" differentiator is
-  precise: cp can't translate `neq`, `gt`, `lt`, `range`,
-  multi-element `in_set`, predicate-on-key. E13 handles all of
-  these natively.
-- Three documented Elle-vs-E13 divergences (above), each with a
-  clear interpretation.
+  corpora and 50,000+ property-test runs.
+- `extract_ghost_family` cross-validates against `classify` on 29/29
+  predicate-bearing boundary cases.
+- The end-to-end loop converges on PG-RR in 1 iteration on the
+  headline Aphyr-style workload; in 2 iterations on a 2-free
+  adversarial case.
+- The loop's regression test detects regressions: a no-op merge
+  mutation causes the assertion to fail with `convergence_reason=
+  no_progress`.
+- All headline numbers reproduce literally on the committed code
+  (`RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md` performs full reproduction).
 
-The project answers Kyle's hallway question with a qualified yes:
-*set theory can push past graph-cycle inference on isolation,
-particularly for arbitrary predicates, value-change phantoms,
-malformed observations, and PG-row-state semantics — and after a
-sustained adversarial review, E13 is at least as strong as
-closed-predicate on every case examined while covering a strictly
-larger predicate language.*
+The project answers Kyle's hallway question with a reframed yes:
+*set-theoretic reasoning over predicate version-sets exposes a
+family of consistent stories that graph-cycle inference flattens, and
+that family can be progressively narrowed by targeted probes against
+a real database — demonstrated end-to-end against PostgreSQL.*
