@@ -59,10 +59,19 @@ a footnote. Reproducing the relevant paragraph here verbatim:
 > red-team review (`RED_TEAM_H16_COUNTING.md`, Mutation 2)
 > demonstrated this concretely: swapping SI's projection from
 > rank-of-commit to joint event-rank of starts+commits changed
-> headline numbers from 24→73 on INSERT-DELETE-INSERT-NULL, 3→9 on
-> S2-shape DELETE, and 2→6 on read-only predicates. **The choice of
-> projection is not a "design call" — it is a definition of what one
-> is measuring.**
+> headline numbers from 24→**108** on INSERT-DELETE-INSERT-NULL, 3→9
+> on S2-shape DELETE, and 2→6 on read-only predicates. **The choice
+> of projection is not a "design call" — it is a definition of what
+> one is measuring.**
+
+(R2 update on the IDIN number: the R1 paragraph reported `73` for
+INSERT-DELETE-INSERT-NULL under event-rank. R2's re-derivation
+(RED_TEAM_H16_COUNTING_R2.md Mutation F) with a fully-blocking
+event-rank enumerator under both integer-blocking and rank-flip-
+blocking strategies converges to 108. The R1 `73` is not reproducible
+from this module and is treated as an R1 artifact. The qualitative
+point — different projection ⇒ different headline — survives; the
+specific number is updated.)
 
 Projections this module commits to:
 - **SER / strict-SER**: project on the integer values of `pos[]`
@@ -110,33 +119,49 @@ of 2000 models was never hit; budgets were 20 s).
 `scripts/h16_counting_property.py` cross-validates SER /
 strict-SER counts via independent brute-force enumeration.
 
-For each of the six demo histories (1 ≤ N ≤ 4), the property test:
+**R3 update (RED_TEAM_H16_COUNTING_R2 Mutation E follow-up).** R2
+established that the prior 6-case `PICK_NAMES` was a curated subset
+that masked 4 disagreements. The property test now sweeps every
+boundary case in `e13_boundary_map.CASES` with N ≤ 4 committed
+transactions — 48 cases, 96 assertions. The four disagreements R2
+surfaced have been fixed in `counting.py`:
+
+1. **Aborted-tx `pos[]` inflation** (case `aborted predicate reader`):
+   `pos[]` was previously allocated over all txs (including aborted),
+   producing extra distinct `pos[]` permutations that don't correspond
+   to distinct serial orders. Fix: aborted-tx slots are constants,
+   only committed txs participate in the projection.
+2. **WRITE-DELETE-WRITE-NULL semantic bug**: the NULL-read encoding's
+   "DELETE option" required all other writers to sit ≤w_tid or ≥reader,
+   but PG row-state semantics make pure-WRITE writers no-ops inside
+   the (delete, reader) window. Fix: only INSERT-effective writers
+   are constrained.
+3. **`delete-removes-from-pred-result` and `S2-shape DELETE pred=neq,v,0`**
+   (matching-value bug): symmetrically, the matching-value encoding's
+   "writer W is the latest" option allowed DELETE m before W, which
+   would render W's WRITE a no-op on an initially-populated key. Fix:
+   when W is non-INSERT-effective and key is initially-populated,
+   DELETE m must be ≥ reader (not ≤W or ≥reader).
+
+Mechanism for the fix: a new helper `_insert_effective_set(sk, obs,
+key, exclude_tid)` returns the set of committed txs whose effective
+contribution to `key` brings the row to a present state via INSERT.
+Pure-WRITE writers on initially-populated keys are NOT in this set
+(under PG row-state semantics, their WRITE is invisible across an
+intervening DELETE).
+
+For each of 48 boundary cases (N ≤ 4), the property test:
 1. Enumerates all N! permutations of the committed tx commit order.
-2. For each permutation, simulates the underlying PG row-state
-   semantics tx-by-tx — applying WRITEs as no-op-on-absent /
-   set-on-present, INSERTs and DELETEs honoring `_is_initially_populated`
-   for keys that are or aren't initially present, predicate reads
-   over the resulting universe — and checks whether the simulated
-   reads match the observation.
-3. For strict-SER, additionally requires the permutation respect
-   real-time precedence (`commit_ns[i] < start_ns[k] ⇒ i < k`).
+2. For each permutation, simulates PG row-state semantics tx-by-tx
+   and checks whether the simulated reads match the observation.
+3. For strict-SER, additionally requires real-time precedence.
 4. Counts permutations that pass.
 5. Asserts the result equals `count_ser_orders` /
    `count_strict_ser_orders` on the same observation.
 
-Results (all six cases, N≤4):
-
-| case | brute SER | E13 SER | brute strict-SER | E13 strict-SER |
-|---|---|---|---|---|
-| RYOW predicate | 1 | 1 | 1 | 1 |
-| read-only predicates | 2 | 2 | 1 | 1 |
-| membership-phantom (eq) | 0 | 0 | 0 | 0 |
-| insert-then-point-read-cross-tx | 1 | 1 | 1 | 1 |
-| S2-shape DELETE pred=all | 1 | 1 | 1 | 1 |
-| INSERT-DELETE-INSERT-NULL | 12 | 12 | 0 | 0 |
-
-All 12 assertions pass. (SI is not brute-forced — its snapshot-time
-freedom would require a different enumeration shape.)
+Results: **96 assertions on 48 cases, all pass** (including the four
+formerly-failing cases). SI is not brute-forced — its snapshot-time
+freedom would require a different enumeration shape.
 
 ## Operationally-meaningful question
 
@@ -219,10 +244,11 @@ levels.
    interface. R1 mutation 3 attempted to surface drift on the demo
    set and could not, but the risk is real.
 4. Counting RC is degenerate (`check_rc` is pure-Python; no formula).
-5. `n_total = N!` assumes every permutation is semantically distinct;
-   for histories with many aborted txs that's misleading. We count
-   over committed txs but `pos[]` includes aborted txs in SER —
-   minor, called out in `_position_key_ser`.
+5. `n_total = N!` is over committed txs only. R3 (this revision)
+   moved `pos[]` enumeration to committed-only too, so `count` and
+   `n_total` are now over the same projection space. The
+   `aborted predicate reader` case used to inflate to count=2 over
+   the same n_total=1; it now reports count=1 / n_total=1.
 
 ## Honest read on H16
 
@@ -233,9 +259,10 @@ uncertainty measure" framing is dropped. The projection choice is
 documented as load-bearing in code, in this writeup, and in
 `HYPOTHESES.md`. The ApproxMC bridge is gone.
 
-**Defensibly supported claims after R2:**
+**Defensibly supported claims after R3:**
 - SER permutation counting (and strict-SER) is mechanically correct
-  on a small corpus (12 brute-force assertions, all pass).
+  on the full small-N boundary corpus (96 brute-force assertions
+  across 48 cases at N≤4, all pass post-fix).
 - Counts under the committed projections distinguish observations
   that L-legality flattens (rows 5, 6 above; cross-corroborated by
   R1 mutation 6's N=3 cases).
@@ -244,6 +271,20 @@ documented as load-bearing in code, in this writeup, and in
   commit orders than SER?) that the binary verdict cannot express,
   and gives a forensic explanation of *why* the verdict is what it
   is.
+
+**Open follow-up (R3 → R4 candidate):** the same encoding pattern
+fixed here in `counting.py` is also present in `inference.py`'s
+`check_ser` / `check_strict_ser` / `check_si`. The verdicts produced
+by `inference.py` happen to match the textbook expected on every case
+in the boundary corpus, but the strict-SER false-negative on
+`WRITE-DELETE-WRITE-NULL` in particular is a latent bug: under PG
+row-state, that history *is* strict-serializable (T0=W, T1=DELETE,
+T2=W is no-op on absent, T3=NULL — real-time order is consistent),
+but `check_strict_ser` returns False. The corpus's `expected:
+serializable` for case 24 is a textbook artifact from before
+`_tx_effective_state` adopted PG row-state semantics. R3 deliberately
+does not change `inference.py`'s behavior or the case-24 expected
+verdict — that's a separate hypothesis-management decision.
 
 **What I am not claiming:**
 - That this is a useful "isolation uncertainty" measure. R1 retired

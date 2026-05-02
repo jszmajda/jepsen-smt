@@ -1,9 +1,9 @@
-"""Model counting (#SMT) over E13's existing isolation-consistency
-encodings.
+"""Model counting (#SMT) over E13's isolation-consistency encodings.
 
-Given an Observation, we rebuild the SAT formula that `check_si` /
-`check_ser` would solve, then count the number of distinct *serial
-orders* (or *commit-rank orders*) consistent with the observation.
+Given an Observation, we build a SAT formula that captures the same
+PG-row-state semantics as `check_si` / `check_ser`, then count the
+number of distinct *serial orders* (or *commit-rank orders*)
+consistent with the observation.
 
 What we measure (read this first — the projection is load-bearing):
 ================================================================
@@ -15,15 +15,20 @@ projection we apply to the underlying SMT model space*. Round 1
 red-team review (`RED_TEAM_H16_COUNTING.md`, Mutation 2) demonstrated
 this concretely: swapping SI's projection from rank-of-commit to
 joint event-rank of starts+commits changed headline numbers from
-24→73 on INSERT-DELETE-INSERT-NULL, 3→9 on S2-shape DELETE, and 2→6
-on read-only predicates. **The choice of projection is not a "design
-call" — it is a definition of what one is measuring.**
+24→108 on INSERT-DELETE-INSERT-NULL (under fully-blocking event-rank
+enumeration; the original R1 number `73` was a partial enumeration
+artifact and is not reproducible — see RED_TEAM_H16_COUNTING_R2.md
+Mutation F), 3→9 on S2-shape DELETE, and 2→6 on read-only predicates.
+**The choice of projection is not a "design call" — it is a
+definition of what one is measuring.**
 
 The projections this module commits to:
 
-- **SER / strict-SER**: project on the integer values of `pos[]`
-  (the permutation of committed-tx positions). Two SMT models with
-  the same `pos[]` permutation are the same SER serial order.
+- **SER / strict-SER**: project on the integer values of `pos[]` over
+  *committed* transactions only (the permutation of committed-tx
+  positions). Two SMT models with the same committed `pos[]`
+  permutation are the same SER serial order. Aborted txs are not
+  enumerated — they don't have a serial position.
   Justification: Adya's serializability is defined as the existence
   of a total order over committed transactions; the natural counting
   unit is "how many such total orders explain the observation".
@@ -35,13 +40,18 @@ The projections this module commits to:
   cleanest equivalent of the SER unit.
 
 **Other reasonable projections give different numbers.** Examples
-that have been tested and produce different numbers (R1 mutation 2):
+that have been tested and produce different numbers:
 
 - joint event-rank of (start[], commit[]) interleaved as a 2N-element
   permutation: distinguishes more SMT models than rank-of-commit
-  alone, gives larger headline counts at SI.
-- projection that includes aborted-tx positions: same SER number;
-  meaningless but still a defensible choice for some questions.
+  alone, gives larger headline counts at SI. Re-derived in
+  RED_TEAM_H16_COUNTING_R2.md Mutation F: 6 on read-only predicates,
+  9 on S2-shape DELETE pred=all, **108** (not the R1 paragraph's
+  reported `73`) on INSERT-DELETE-INSERT-NULL.
+- projection that includes aborted-tx positions: meaningless inflation;
+  the prior version of this module did this and got count=2 instead
+  of the correct count=1 on `aborted predicate reader`. Per R2
+  Mutation E. Fixed: pos[] is now over committed txs only.
 
 The "n_total = N!" denominator only fits the rank/permutation
 projections committed to here. **Comparing SI counts to SER counts
@@ -89,6 +99,7 @@ from .inference import (
     _inserters_of_key,
     _is_initially_populated,
     _own_preceding_write,
+    _tx_effective_state,
     _validate_no_sentinel_leak,
     _writers_of_key,
     _writers_of_key_value,
@@ -130,6 +141,40 @@ def _factorial(n: int) -> int:
     return math.factorial(n)
 
 
+def _insert_effective_set(sk, obs: Observation, key: int,
+                          exclude_tid: int) -> set[int]:
+    """Set of committed tx ids whose effective contribution to `key`
+    brings the row to a *present* state via INSERT.
+
+    A pure WRITE on an initially-populated key is NOT insert-effective:
+    PG row-state semantics make it a no-op on absent rows, so the
+    writer doesn't bring the row back if a DELETE precedes it in
+    serial order.
+
+    A tx with `[insert(k, v), delete(k)]` has effective DELETE_SENTINEL
+    and is therefore NOT in this set (it ends in absent).
+    A tx with `[delete(k), insert(k, v)]` ends present at v and IS
+    in this set.
+
+    The encoder uses this to differentiate writers whose serial
+    placement matters for absence/presence (insert-effective and
+    delete-effective) from writers whose serial placement is invisible
+    to a NULL/absent reader because their WRITE was a no-op (pure-WRITE
+    on absent row). Per RED_TEAM_H16_COUNTING_R2.md Mutation E.
+    """
+    out: set[int] = set()
+    for tid in range(sk.n_txns):
+        if tid == exclude_tid or obs.aborted.get(tid, False):
+            continue
+        if not any(op.kind == OpKind.INSERT and op.key == key
+                   for op in sk.transactions[tid].ops):
+            continue
+        eff = _tx_effective_state(sk, tid, key)
+        if eff is not None and eff != DELETE_SENTINEL:
+            out.add(tid)
+    return out
+
+
 # ---------- Constraint rebuilders ----------
 #
 # These functions REBUILD the constraint set that check_ser / check_si
@@ -141,10 +186,32 @@ def _factorial(n: int) -> int:
 
 
 def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
-    """Rebuild check_ser's constraint set (point reads + predicate reads).
-    Returns (solver, pos_vars, infeasible_pre, why) where infeasible_pre
-    is True iff the encoder-level pre-pass already returned False (no
-    legal model exists)."""
+    """Build SER constraint set with PG row-state semantics (point
+    reads + predicate reads). Returns (solver, pos_vars, infeasible_pre,
+    why) where infeasible_pre is True iff the encoder-level pre-pass
+    already returned False (no legal model exists).
+
+    PG row-state semantics (per RED_TEAM_E13_ROUND6 finding 2 and
+    RED_TEAM_H16_COUNTING_R2 Mutation E):
+      - WRITE on absent row is a no-op (cross-tx as well as intra-tx).
+      - INSERT-effective writers (those with an INSERT op whose final
+        effective state is non-DELETE) bring an absent row to present.
+      - DELETE-effective writers (those whose final effective state is
+        DELETE_SENTINEL) make a present row absent.
+      - Pure WRITE-effective writers (no INSERT op, effective value
+        non-DELETE) only modify the row if the row is present at
+        their pos[]; otherwise they are no-ops.
+
+    The encoding for absent / matching / non-matching reads needs to
+    differentiate INSERT-effective vs pure-WRITE-effective writers when
+    enforcing window constraints around DELETE / latest-writer options,
+    or it overcounts (matching: pure-WRITE invalid serial orders
+    admitted as valid) and undercounts (NULL-read: valid orders with
+    pure-WRITE in [delete, reader] window rejected).
+
+    pos[] is allocated only over committed tids; aborted txs get a
+    constant placeholder (irrelevant — no constraint references them).
+    """
     sk = obs.skeleton
     N = sk.n_txns
 
@@ -154,10 +221,20 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
 
     s = z3.Solver()
     s.set("timeout", timeout_ms)
-    pos = [z3.Int(f"pos_{i}") for i in range(N)]
-    for i in range(N):
-        s.add(pos[i] >= 0, pos[i] < N)
-    s.add(z3.Distinct(*pos))
+    committed = _committed_tids(obs)
+    n_committed = len(committed)
+    pos: list = [None] * N
+    for i, tid in enumerate(committed):
+        pos[tid] = z3.Int(f"pos_{tid}")
+        s.add(pos[tid] >= 0, pos[tid] < n_committed)
+    # Aborted txs: assign a constant out-of-range position so any
+    # accidental reference resolves to a stable value distinct from
+    # all committed positions. Constraints never reference these.
+    for tid in range(N):
+        if pos[tid] is None:
+            pos[tid] = z3.IntVal(-1 - tid)
+    if n_committed > 0:
+        s.add(z3.Distinct(*[pos[tid] for tid in committed]))
 
     # Point reads
     for (tid, op_idx), v in obs.reads.items():
@@ -172,19 +249,27 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                 s.add(z3.BoolVal(False))
                 continue
             writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            insert_eff = _insert_effective_set(sk, obs, op.key, tid)
             options = []
             if not _is_initially_populated(sk, op.key):
-                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
-                cond = [pos[ins] >= pos[tid] for ins in inserters]
+                # Unborn-key option: no INSERT-effective writer commits
+                # before reader. Pure-WRITEs and DELETEs irrelevant
+                # (no row to modify until INSERT).
+                cond = [pos[ins] >= pos[tid] for ins in insert_eff]
                 options.append(z3.And(*cond) if cond else z3.BoolVal(True))
             for (w_tid, w_val) in writers_of_key:
                 if w_val != DELETE_SENTINEL:
                     continue
+                # DELETE option: w_tid is a DELETE-effective writer that
+                # commits before reader, AND no INSERT-effective writer
+                # is between (w_tid, reader). Pure-WRITE writers in the
+                # window are no-ops (row absent after w_tid's DELETE).
                 cond = [pos[w_tid] < pos[tid]]
-                for (m, _val) in writers_of_key:
+                for m in insert_eff:
                     if m == w_tid:
                         continue
-                    cond.append(z3.Or(pos[m] <= pos[w_tid], pos[m] >= pos[tid]))
+                    cond.append(z3.Or(pos[m] <= pos[w_tid],
+                                      pos[m] >= pos[tid]))
                 options.append(z3.And(*cond))
             if not options:
                 return None, None, True, (
@@ -198,7 +283,17 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
             s.add(z3.BoolVal(False))
             continue
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
-        if v == 0 and _is_initially_populated(sk, op.key):
+        insert_eff = _insert_effective_set(sk, obs, op.key, tid)
+        initially_pop = _is_initially_populated(sk, op.key)
+        if v == 0 and initially_pop:
+            # v=0 on initially-populated key: requires that NO
+            # state-changing event has produced a non-zero state
+            # before reader. State-changers: DELETE-effective and
+            # INSERT-effective writers (must be ≥ reader). Non-zero
+            # pure-WRITE writers must also be ≥ reader (they would
+            # set v to non-zero on a present row). Note: a DELETE
+            # before reader leaves row absent, NOT v=0; so DELETEs
+            # must be ≥ reader too.
             forbids = [pos[j] >= pos[tid] for (j, val) in writers_of_key
                        if val not in (None, 0)]
             if forbids:
@@ -210,12 +305,47 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                     f"read({op.key})={v} no committed writer (SER)")
             options = []
             for j in matching:
+                # j wrote effective value v. For j's value to be visible
+                # at reader: pos[j] < pos[reader]. No other writer in
+                # (j, reader) window may change state to a different
+                # value (INSERT-effective changes to its insert value;
+                # DELETE makes absent; pure-WRITE writes its value).
+                # Additionally, if j is non-INSERT-effective AND the
+                # key is initially populated, then j's WRITE landed on
+                # present — so no DELETE may sit BEFORE j (else j is
+                # no-op and can't produce v). And if j is non-INSERT
+                # AND key is initially-non-populated, no model exists
+                # (j needs a row to modify and the row never came to be).
                 cond = [pos[j] < pos[tid]]
-                for (m, _val) in writers_of_key:
+                j_is_insert_eff = j in insert_eff
+                if not j_is_insert_eff and not initially_pop:
+                    # j needs a present row but key is unborn and j
+                    # doesn't INSERT — impossible to reach v from j.
+                    continue
+                for (m, m_val) in writers_of_key:
                     if m == j:
                         continue
-                    cond.append(z3.Or(pos[m] <= pos[j], pos[m] >= pos[tid]))
+                    if m_val == DELETE_SENTINEL:
+                        if not j_is_insert_eff and initially_pop:
+                            # m must be after reader: a DELETE before
+                            # reader would either pre-empt j (no-op)
+                            # or leave absent at reader.
+                            cond.append(pos[m] >= pos[tid])
+                        else:
+                            # j brings the row back via INSERT, so a
+                            # DELETE m can be before j (j re-inserts).
+                            # m just can't be in (j, reader).
+                            cond.append(z3.Or(pos[m] <= pos[j],
+                                              pos[m] >= pos[tid]))
+                    else:
+                        # Non-DELETE m (INSERT-effective or pure-WRITE):
+                        # m in (j, reader) would change state.
+                        cond.append(z3.Or(pos[m] <= pos[j],
+                                          pos[m] >= pos[tid]))
                 options.append(z3.And(*cond))
+            if not options:
+                return None, None, True, (
+                    f"read({op.key})={v}: no model under PG row-state semantics")
             s.add(z3.Or(*options))
 
     # Predicate reads
@@ -255,12 +385,14 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                         s.add(z3.BoolVal(False))
                 continue
             writers = list(_writers_of_key(sk, obs, k, tid))
+            insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+            initially_pop_k = _is_initially_populated(sk, k)
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
                 if not predicate_matches(op.predicate, k, v_obs):
                     return None, None, True, (
                         f"predicate row ({k},{v_obs}) malformed (SER)")
-                if v_obs == 0 and _is_initially_populated(sk, k):
+                if v_obs == 0 and initially_pop_k:
                     forbids = [pos[w] >= pos[tid] for (w, val) in writers
                                if val not in (None, 0)]
                     if forbids:
@@ -272,26 +404,57 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                             f"predicate key {k}={v_obs} no committed writer")
                     options = []
                     for (w, _) in matching:
+                        w_is_insert_eff = w in insert_eff_k
+                        if not w_is_insert_eff and not initially_pop_k:
+                            continue
                         cond = [pos[w] < pos[tid]]
-                        for (m, _val) in writers:
+                        for (m, m_val) in writers:
                             if m == w:
                                 continue
-                            cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                            if m_val == DELETE_SENTINEL:
+                                if not w_is_insert_eff and initially_pop_k:
+                                    cond.append(pos[m] >= pos[tid])
+                                else:
+                                    cond.append(z3.Or(pos[m] <= pos[w],
+                                                      pos[m] >= pos[tid]))
+                            else:
+                                cond.append(z3.Or(pos[m] <= pos[w],
+                                                  pos[m] >= pos[tid]))
                         options.append(z3.And(*cond))
+                    if not options:
+                        return None, None, True, (
+                            f"predicate key {k}={v_obs}: no model "
+                            f"under PG row-state semantics")
                     s.add(z3.Or(*options))
             else:
+                # k not in result → "no matching value at reader". Can be:
+                #  (a) no INSERT-effective writer of a matching value
+                #      committed before reader (initially-non-pop) AND no
+                #      pure-WRITE writer of matching value succeeded;
+                #  (b) initial v=0 doesn't match;
+                #  (c) latest state-change before reader is DELETE or a
+                #      writer of a non-matching value, and any later
+                #      no-op pure-WRITEs of matching value don't matter.
                 non_matching_options = []
-                if not _is_initially_populated(sk, k):
-                    inserters = list(_inserters_of_key(sk, obs, k, tid))
-                    cond = [pos[ins] >= pos[tid] for ins in inserters]
+                if not initially_pop_k:
+                    # Unborn for reader: no INSERT-effective before reader.
+                    cond = [pos[ins] >= pos[tid] for ins in insert_eff_k]
                     non_matching_options.append(
                         z3.And(*cond) if cond else z3.BoolVal(True))
-                if _is_initially_populated(sk, k) \
+                if initially_pop_k \
                         and not predicate_matches(op.predicate, k, 0):
+                    # Initial state matches → row not in result. Need
+                    # all state-change events ≥ reader. State-change =
+                    # DELETE or any non-zero writer (pure-WRITE or
+                    # INSERT-effective).
                     cond = [pos[w] >= pos[tid] for (w, val) in writers
                             if val not in (None, 0)]
                     non_matching_options.append(
                         z3.And(*cond) if cond else z3.BoolVal(True))
+                # Latest state-change before reader is non-matching:
+                # either a DELETE (absent → not in result) or a
+                # non-matching-value writer (effective only if
+                # row-present-at-w).
                 for (w, val) in writers:
                     if val is None or val == 0:
                         continue
@@ -299,10 +462,29 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
                     if not is_delete and predicate_matches(op.predicate, k, val):
                         continue
                     cond = [pos[w] < pos[tid]]
-                    for (m, _) in writers:
-                        if m == w:
+                    if is_delete:
+                        for m in insert_eff_k:
+                            if m == w:
+                                continue
+                            cond.append(z3.Or(pos[m] <= pos[w],
+                                              pos[m] >= pos[tid]))
+                    else:
+                        # Non-matching pure-WRITE or INSERT-effective.
+                        w_is_insert_eff = w in insert_eff_k
+                        if not w_is_insert_eff and not initially_pop_k:
                             continue
-                        cond.append(z3.Or(pos[m] <= pos[w], pos[m] >= pos[tid]))
+                        for (m, m_val) in writers:
+                            if m == w:
+                                continue
+                            if m_val == DELETE_SENTINEL:
+                                if not w_is_insert_eff and initially_pop_k:
+                                    cond.append(pos[m] >= pos[tid])
+                                else:
+                                    cond.append(z3.Or(pos[m] <= pos[w],
+                                                      pos[m] >= pos[tid]))
+                            else:
+                                cond.append(z3.Or(pos[m] <= pos[w],
+                                                  pos[m] >= pos[tid]))
                     non_matching_options.append(z3.And(*cond))
                 if not non_matching_options:
                     return None, None, True, (
@@ -390,11 +572,25 @@ def _enumerate_count(s: z3.Solver, vars_: list, key_fn,
 
 def _position_key_ser(model, pos_vars: list) -> tuple:
     """For SER: project on the integer values of pos_vars (= the
-    permutation of committed-tx positions). Aborted txs also get a
-    position but it doesn't constrain consistency, so we still include
-    it (treating the projection as the full permutation tuple)."""
-    return tuple(model[v].as_long() if model[v] is not None else -1
-                 for v in pos_vars)
+    permutation of *committed-tx* positions). Aborted txs do not
+    receive a serial position and are excluded from the projection,
+    consistent with `n_total = (n_committed)!`."""
+    out = []
+    for v in pos_vars:
+        if v is None:
+            continue
+        val = model[v]
+        if val is None:
+            out.append(-1)
+        else:
+            out.append(val.as_long())
+    return tuple(out)
+
+
+def _committed_pos_vars(pos, committed: list[int]) -> list:
+    """Extract the Int pos vars for committed tids (drop the placeholder
+    constants for aborted tids)."""
+    return [pos[tid] for tid in committed]
 
 
 def count_ser_orders(obs: Observation,
@@ -411,14 +607,16 @@ def count_ser_orders(obs: Observation,
             level="ser", consistent=False, count=0, n_total=n_total,
             elapsed_s=time.time() - t0,
             notes=[f"pre-pass infeasible: {why}"])
+    proj_vars = _committed_pos_vars(pos, committed)
     count, cap, _ = _enumerate_count(
-        s, pos, _position_key_ser,
+        s, proj_vars, _position_key_ser,
         max_models=max_models, time_budget_s=time_budget_s)
     consistent = count > 0
     return CountResult(
         level="ser", consistent=consistent, count=count, n_total=n_total,
         cap_reached=cap, elapsed_s=time.time() - t0,
-        notes=[f"projected on pos_vars (permutation of {len(pos)} txs)"])
+        notes=[f"projected on pos_vars (permutation of {len(committed)} "
+               f"committed txs)"])
 
 
 def count_strict_ser_orders(obs: Observation,
@@ -435,11 +633,13 @@ def count_strict_ser_orders(obs: Observation,
             level="strict-ser", consistent=False, count=0, n_total=n_total,
             elapsed_s=time.time() - t0,
             notes=[f"pre-pass infeasible: {why}"])
+    proj_vars = _committed_pos_vars(pos, committed)
     count, cap, _ = _enumerate_count(
-        s, pos, _position_key_ser,
+        s, proj_vars, _position_key_ser,
         max_models=max_models, time_budget_s=time_budget_s)
     consistent = count > 0
-    notes = [f"projected on pos_vars (strict-SER permutation, {len(pos)} txs)"]
+    notes = [f"projected on pos_vars (strict-SER permutation of "
+             f"{len(committed)} committed txs)"]
     if why:
         notes.append(why)
     return CountResult(
@@ -486,7 +686,8 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
                 s.add(z3.Not(z3.And(start[i] < commit[k],
                                     start[k] < commit[i])))
 
-    # Predicate-read constraints (mirrors check_si).
+    # Predicate-read constraints (mirrors check_si, with PG row-state
+    # corrections per RED_TEAM_H16_COUNTING_R2 Mutation E).
     for (tid, op_idx), rows in obs.predicate_reads.items():
         if obs.aborted.get(tid, False):
             continue
@@ -523,12 +724,14 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
                         s.add(z3.BoolVal(False))
                 continue
             writers = list(_writers_of_key(sk, obs, k, tid))
+            insert_eff_k = _insert_effective_set(sk, obs, k, tid)
+            initially_pop_k = _is_initially_populated(sk, k)
             if k in observed_by_key:
                 v_obs = observed_by_key[k]
                 if not predicate_matches(op.predicate, k, v_obs):
                     return None, None, None, True, (
                         f"predicate row ({k},{v_obs}) malformed (SI)")
-                if v_obs == 0 and _is_initially_populated(sk, k):
+                if v_obs == 0 and initially_pop_k:
                     forbids = []
                     for (w_tid, w_val) in writers:
                         if w_val not in (None, 0):
@@ -542,22 +745,34 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
                             f"predicate key {k}={v_obs} no writer (SI)")
                     options = []
                     for (j, _) in matching:
+                        j_is_insert_eff = j in insert_eff_k
+                        if not j_is_insert_eff and not initially_pop_k:
+                            continue
                         cond = [commit[j] < start[tid]]
-                        for (m, _val) in writers:
+                        for (m, m_val) in writers:
                             if m == j:
                                 continue
-                            cond.append(z3.Or(commit[m] <= commit[j],
-                                              commit[m] >= start[tid]))
+                            if m_val == DELETE_SENTINEL:
+                                if not j_is_insert_eff and initially_pop_k:
+                                    cond.append(commit[m] >= start[tid])
+                                else:
+                                    cond.append(z3.Or(commit[m] <= commit[j],
+                                                      commit[m] >= start[tid]))
+                            else:
+                                cond.append(z3.Or(commit[m] <= commit[j],
+                                                  commit[m] >= start[tid]))
                         options.append(z3.And(*cond))
+                    if not options:
+                        return None, None, None, True, (
+                            f"predicate key {k}={v_obs}: no model (SI)")
                     s.add(z3.Or(*options))
             else:
                 non_matching_options = []
-                if not _is_initially_populated(sk, k):
-                    inserters = list(_inserters_of_key(sk, obs, k, tid))
-                    cond = [commit[ins] >= start[tid] for ins in inserters]
+                if not initially_pop_k:
+                    cond = [commit[ins] >= start[tid] for ins in insert_eff_k]
                     non_matching_options.append(
                         z3.And(*cond) if cond else z3.BoolVal(True))
-                if _is_initially_populated(sk, k) \
+                if initially_pop_k \
                         and not predicate_matches(op.predicate, k, 0):
                     cond = []
                     for (w_tid, w_val) in writers:
@@ -572,11 +787,28 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
                     if not is_delete and predicate_matches(op.predicate, k, w_val):
                         continue
                     cond = [commit[w_tid] < start[tid]]
-                    for (m, _) in writers:
-                        if m == w_tid:
+                    if is_delete:
+                        for m in insert_eff_k:
+                            if m == w_tid:
+                                continue
+                            cond.append(z3.Or(commit[m] <= commit[w_tid],
+                                              commit[m] >= start[tid]))
+                    else:
+                        w_is_insert_eff = w_tid in insert_eff_k
+                        if not w_is_insert_eff and not initially_pop_k:
                             continue
-                        cond.append(z3.Or(commit[m] <= commit[w_tid],
-                                          commit[m] >= start[tid]))
+                        for (m, m_val) in writers:
+                            if m == w_tid:
+                                continue
+                            if m_val == DELETE_SENTINEL:
+                                if not w_is_insert_eff and initially_pop_k:
+                                    cond.append(commit[m] >= start[tid])
+                                else:
+                                    cond.append(z3.Or(commit[m] <= commit[w_tid],
+                                                      commit[m] >= start[tid]))
+                            else:
+                                cond.append(z3.Or(commit[m] <= commit[w_tid],
+                                                  commit[m] >= start[tid]))
                     non_matching_options.append(z3.And(*cond))
                 if not non_matching_options:
                     return None, None, None, True, (
@@ -596,16 +828,16 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
                 s.add(z3.BoolVal(False))
                 continue
             writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            insert_eff = _insert_effective_set(sk, obs, op.key, tid)
             options = []
             if not _is_initially_populated(sk, op.key):
-                inserters = list(_inserters_of_key(sk, obs, op.key, tid))
-                cond = [commit[ins] >= start[tid] for ins in inserters]
+                cond = [commit[ins] >= start[tid] for ins in insert_eff]
                 options.append(z3.And(*cond) if cond else z3.BoolVal(True))
             for (w_tid, w_val) in writers_of_key:
                 if w_val != DELETE_SENTINEL:
                     continue
                 cond = [commit[w_tid] < start[tid]]
-                for (m, _val) in writers_of_key:
+                for m in insert_eff:
                     if m == w_tid:
                         continue
                     cond.append(z3.Or(commit[m] <= commit[w_tid],
@@ -622,7 +854,9 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
             s.add(z3.BoolVal(False))
             continue
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
-        if v == 0 and _is_initially_populated(sk, op.key):
+        insert_eff = _insert_effective_set(sk, obs, op.key, tid)
+        initially_pop = _is_initially_populated(sk, op.key)
+        if v == 0 and initially_pop:
             forbids = []
             for (w_tid, w_val) in writers_of_key:
                 if w_val not in (None, 0):
@@ -636,12 +870,22 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
                 return None, None, None, True, (
                     f"read({op.key})={v} no writer (SI)")
             for j, _ in matching:
+                j_is_insert_eff = j in insert_eff
+                if not j_is_insert_eff and not initially_pop:
+                    continue
                 cond = [commit[j] < start[tid]]
-                for (m, _val) in writers_of_key:
+                for (m, m_val) in writers_of_key:
                     if m == j:
                         continue
-                    cond.append(z3.Or(commit[m] <= commit[j],
-                                      commit[m] >= start[tid]))
+                    if m_val == DELETE_SENTINEL:
+                        if not j_is_insert_eff and initially_pop:
+                            cond.append(commit[m] >= start[tid])
+                        else:
+                            cond.append(z3.Or(commit[m] <= commit[j],
+                                              commit[m] >= start[tid]))
+                    else:
+                        cond.append(z3.Or(commit[m] <= commit[j],
+                                          commit[m] >= start[tid]))
                 origin_options.append(z3.And(*cond))
             s.add(z3.Or(*origin_options))
 

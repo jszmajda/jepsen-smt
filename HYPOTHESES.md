@@ -442,6 +442,44 @@ the delete and the reader); fix the aborted-tx pos[] inflation (count
 only over committed-tx orderings); update the doc with the verifiable
 number (108) for IDIN event-rank.
 
+**R3 fixes (worktree-agent-af90877809caef923, this commit):**
+- `_insert_effective_set(sk, obs, key, exclude_tid)` helper added in
+  `counting.py`. Returns the set of committed txs whose effective
+  contribution to `key` brings the row to a *present* state via INSERT.
+  Pure-WRITE writers on initially-populated keys are NOT in this set
+  (PG row-state: WRITE on absent row is a no-op).
+- NULL-read encoding (point + predicate, both SER and SI): the
+  "DELETE option" now constrains only INSERT-effective writers from
+  the (delete, reader) window. Pure-WRITE writers can sit anywhere.
+  Fixes WRITE-DELETE-WRITE-NULL: brute SER=12 strict=1 now matches.
+- Matching-value encoding (point + predicate, both SER and SI): when
+  the chosen writer W is non-INSERT-effective AND the key is
+  initially populated, DELETE other-writers m must be ≥ reader (not
+  ≤W or ≥reader). Fixes `delete-removes-from-pred-result` and
+  `S2-shape DELETE pred=neq,v,0`: brute SER=2 now matches.
+- `pos[]` enumeration projection moved to committed-tids only.
+  `n_total = (n_committed)!`. Fixes `aborted predicate reader`
+  inflation: count=1 / n_total=1 (was count=2 / n_total=1).
+- Property test widened to all 48 boundary cases with N ≤ 4. **96
+  assertions on 48 cases, all pass post-fix** (was 12 on 6).
+- `H16_COUNTING_DEMO.md` and `counting.py` docstring: 73 → 108 for
+  the IDIN event-rank projection number.
+- `requirements.txt`: dropped `pyapproxmc==4.1.24` (declared but
+  never imported since R2's removal).
+
+**Open finding flagged for next round:** `inference.py`'s
+`check_ser` / `check_strict_ser` / `check_si` carry the same
+encoding bug. For WRITE-DELETE-WRITE-NULL, `check_strict_ser`
+returns False (no model) where the case is actually
+strict-serializable under PG row-state. Verdict happens to match
+the corpus's `expected: serializable` because the expected was
+written under different semantic assumptions; both the encoder and
+the expected are wrong in matching ways. Not in scope for this turn
+— the R2 directive said the bug was in counting.py and that was the
+narrowest correct read of "what counting needs to fix." Propagating
+the fix to inference.py would change case 24's expected verdict and
+should be a separate hypothesis-management decision.
+
 ## Hypotheses retired (overturned or made obsolete)
 
 ### Original Hypothesis (pre-fix): "20× speedup of SMT-guided generation over random workloads"
