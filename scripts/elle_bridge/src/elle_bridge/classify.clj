@@ -2,14 +2,23 @@
   "Bridge to Elle's checkers. Two checker paths:
    - elle.rw-register for point-read histories (the default).
    - elle.closed-predicate for predicate-read histories whose predicates
-     fall in closed-predicate's supported language (:true / [:= v] /
-     [:mod m t]). Run alongside rw-register when the input has predicate
-     reads AND every predicate is translatable.
+     fall in closed-predicate's supported language (:true / [:= v]).
+     Run alongside rw-register when the input has predicate reads AND
+     every predicate is translatable.
+
+   Note: elle.closed-predicate also accepts [:mod m t] natively, but the
+   bridge's translate-predicate has no `mod` arm, so any 'mod' input is
+   currently routed to :elle-bridge/untranslatable. If a future workload
+   needs `mod` support, add the corresponding arm to translate-predicate
+   below (see RED_TEAM_H10_BRIDGE.md F1, fixed 2026-04-27).
 
    Input JSON schema (per transaction):
      {tid, aborted, start_ns, commit_ns,
       ops: [{kind: 'r'|'w'|'pr', key?, value?, observed?,
-             predicate?: ['all'] | ['eq', 'v', N] | ['mod', M, T] | ...}]}
+             predicate?: ['all'] | ['eq', 'v', N]
+                       | ['range', 'v', N, N]    (zero-width)
+                       | ['in_set', 'v', [N]]    (singleton)
+                       | ...                     (otherwise untranslatable)}]}
 
    Output: a map with both classifiers' verdicts when applicable."
   (:require [clojure.data.json :as json]
@@ -168,7 +177,19 @@
 (defn cp-mops-for-tx
   "Convert one of our transactions to closed-predicate mops. Iterate
    with the original op index so multiple identical predicate reads
-   each get a distinct lookup key into predicate-reads."
+   each get a distinct lookup key into predicate-reads.
+
+   Documented behaviors (per RED_TEAM_H10_BRIDGE.md, R1 2026-04-27):
+   - F3: if a `pr` op's `tid/op_idx` key is missing from
+     `predicate-reads`, the result-set defaults to `[]` (empty match).
+     This is intentional but masks Python-side typos in the harness.
+     The bridge is the wrong place to reject — `[]` is a legitimate
+     observation. Probe `f3-missing-pr-entry` exercises this.
+   - F5: a tx with two INSERT ops on the same key is passed through
+     to closed-predicate without rejection. cp itself silently accepts
+     this (no anomaly emitted). The harness/skeleton layer is the
+     correct place to validate input shape; the bridge is a faithful
+     translator. Probe `f5-double-insert-same-key` documents this."
   [{:strs [tid ops] :as tx} predicate-reads]
   (let [translated
         (->> ops

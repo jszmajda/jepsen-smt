@@ -114,22 +114,34 @@ predicate workloads when commits are interleaved.
 **Status:** OPEN. Gated by H7 and H8.
 
 ### H10 — The closed-predicate bridge translation is faithful (no Elle-side bugs introduced by our translation that bias the comparison toward E13)
-**Status:** SUPPORTED with caveats (2026-05-02, Team D round 1).
+**Status:** SUPPORTED with caveats (2026-05-02, Team D round 1; R2 ablation 2026-04-27).
 **Evidence:** 12/12 boundary cases match on strongest-consistency for both
 rw-register and closed-predicate (`H10_BRIDGE_AUDIT.md`); 12/12 anomaly-
-type sets match; 12/12 adversarial probes match. Time-reversal probe
+type sets match; 12+4 adversarial probes match. Time-reversal probe
 confirms the post-2026-04-26 realtime-passing fix is intact.
 **Red-team verdict:** SUPPORTS_CLAIM (`RED_TEAM_H10_BRIDGE.md`). Mutation
 testing: 4/5 mutation classes caught directly by the 12-case audit; 1/5
 (drop `:time` from `build-cp-history`) caught only by probe 11. So the
 realtime sub-claim depends on the probe, not on the main 12 cases.
-**Caveats from R1:**
-- F1: docstring claims `[:mod m t]` is supported but `translate-predicate`
-  has no `mod` arm — silent-degradation risk if E13 ever emits one.
-- F3: `predicate_reads` defaults silently to `[]` for missing keys.
-- F4: very-long histories with degenerate values throw cp's
-  `:multiple-writes-of-same-value`; bridge doesn't catch.
-- F5: double-INSERT same key in same tx silently accepted.
+**R1 caveats and R2 disposition:**
+- F1 — **FIXED 2026-04-27.** Docstring drift on `[:mod m t]`: classify.clj
+  no longer claims `mod` is supported; replaced with an explicit note
+  that the bridge does not translate `mod` even though cp accepts it.
+- F3 — **DOCUMENTED + PROBED.** `predicate_reads` silent-default-to-`[]`
+  is intentional bridge behavior (rejection is the harness's job; `[]`
+  is a legitimate observation). `cp-mops-for-tx` docstring documents
+  this. `probe4.clj` adds two probes (`f3a`, `f3b`) verifying the
+  silent default produces verdicts indistinguishable from explicit-`[]`.
+- F4 — **PUNTED.** Long-history `:multiple-writes-of-same-value`
+  exception not yet caught by the bridge. Out of scope for R2 (only
+  fires on histories the project doesn't emit).
+- F5 — **DOCUMENTED + PROBED.** Bridge passes double-INSERT same-key
+  through faithfully; cp silently accepts. `cp-mops-for-tx` docstring
+  records the chosen disposition (harness/skeleton is the correct
+  validation layer). `probe4.clj` adds `f5a` (same-tx) and `f5b`
+  (cross-tx) probes; both match hand-coded baselines.
+**R2 audit re-run:** 12/12 boundary cases still match; 4/4 R2 probes
+match. JAR rebuilt post-docstring change.
 
 ## New hypotheses (2026-05-02 strategic pivot)
 
@@ -405,3 +417,7 @@ Per-team Round 2 disposition:
 - **Team D** — ablation: fix docstring drift on `[:mod m t]` (F1), add
   audit cases for F3/F5 robustness probes, optionally add a small
   fuzzer-driven differential against the bridge.
+  **R2 outcome (2026-04-27):** F1 docstring fixed; F3 and F5 documented
+  + probed (`probe4.clj`, 4 probes, 4/4 match); F4 punted; original
+  12-case audit re-run passes 12/12. Optional fuzzer skipped — F3/F5
+  probes already exercise the silent-acceptance paths.
