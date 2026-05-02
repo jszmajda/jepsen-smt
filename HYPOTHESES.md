@@ -228,3 +228,50 @@ In-flight artifacts that exist outside this pattern (e.g. the
 should be treated as pre-experiment notes: not committed as final,
 re-done properly via an experimenter turn before being claimed as
 evidence for any hypothesis.
+
+## Active teams (2026-05-02)
+
+Four parallel teams, each running an experimenter → red-teamer cycle
+in an isolated worktree. Orchestrator merges/cherry-picks after each
+cycle and decides expansion vs. ablation.
+
+### Team A — Ghost-family demonstration → API → utility
+Sequential: H11 → H12 → H13.
+- E1 (this round): build a minimal hand-crafted demonstration of H11.
+  One small history where two distinct invisible-version assignments
+  yield DSGs that differ in cycle structure under some isolation
+  level. Output: short script + brief.
+- R1: attack the demonstration. Is the difference real or cosmetic?
+  Could the same effect emerge without family framing?
+
+### Team B — Model counting / #SMT (H16)
+Single hypothesis, single first turn.
+- E1: prototype #SMT counting via ApproxMC over E13's existing
+  encoding. Output: per-isolation-level count of consistent serial
+  orders for the boundary corpus (or a subset).
+- R1: attack the counting framework. Are the numbers meaningful? Does
+  ApproxMC's approximation matter? Does counting distinguish anything
+  L-legality already distinguishes?
+
+### Team C — Predicate VSet algebra (H15)
+Deepest of the four.
+- E1: implement symbolic VSet operations (intersect, project,
+  complement) over predicate version sets. Demonstrate narrowing on a
+  case where naive enumeration would be intractable.
+- R1: attack — is the symbolic encoding doing real work, or shadowing
+  what Z3 already does implicitly? Edge cases that fail?
+
+### Team D — Bridge faithfulness audit (H10)
+Smallest scope.
+- E1: take a fixed set of histories; drive both the project's bridge
+  translation AND from-scratch Clojure histories with `clj`. Compare
+  Elle verdicts. Quantify any divergence.
+- R1: attack — is the audit's history sample representative? Bridge
+  edge cases not covered?
+
+### Sequencing
+- Round 1: E1 turns for A, B, C, D dispatched in parallel (worktrees).
+- Round 2: R1 turns for A, B, C, D dispatched in parallel after each
+  E1 lands.
+- Orchestrator updates register after each cycle; decides next move
+  per team independently.
