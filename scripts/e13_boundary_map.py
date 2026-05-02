@@ -641,6 +641,46 @@ CASES.append(case("DELETE-then-INSERT intra-tx (effective INSERT)",
                   point_reads={(1, 0): 70},
                   start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
 
+# 52. H17 R4 regression: INSERT-DELETE pair with NO downstream observable
+#     read of the inserted row. Pre-R4 the H17 pair `(T0, T1, 2)` fired
+#     at SER level even though no tx observed (2)=100, over-stricting
+#     the encoder vs cp (cp says strict-SER on this shape; per
+#     RED_TEAM_H17_FIX_R3 claim 5 / seed=3 i=37). R4 narrowing gates
+#     filter 3 on a downstream observed read of the row instance — at
+#     SER (and SI) this pair is now suppressed. The encoder still
+#     rejects strict-SER on real-time grounds (real-time T0 < T1
+#     forces T0 first; T0 ends with (2)=100; T1 reads (2)=None
+#     — contradicts strict-SER). Encoder strongest: SER. Matches cp
+#     at SER level (cp also accepts SER); cp accepts strict-SER but
+#     that's an unrelated filter-3-real-time residual concern.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 20), Op.delete(0), Op.insert(2, 100)]),
+    Transaction(1, [Op.r(2), Op.delete(2)]),
+], n_keys=3)
+CASES.append(case("H17 R4 regression: INS+DEL no downstream observation (cp SER)",
+                  "serializable", sk,
+                  point_reads={(1, 0): None}))
+
+# 53. H17 R4 regression sibling (matches seed=1 i=83 shape): cross-tx
+#     INS+DEL on key 2 with no downstream observation of (2,50). T0
+#     INSERTs (2,50) (along with other ops); T3 DELETEs (2). T2 and T3
+#     read (2)=None. Pre-R4 the H17 pair (T0,T3,2) fired at SER level
+#     even though (2)=50 is never observed; cp says SER (the inserter
+#     can be ordered after the deleter as a fresh row instance the
+#     deleter doesn't see). R4 narrowing suppresses the SER pair;
+#     encoder accepts SER. Matches cp's SER acceptance for this shape.
+sk = Skeleton([
+    Transaction(0, [Op.r(0), Op.insert(2, 50)]),
+    Transaction(1, [Op.insert(1, 100)]),
+    Transaction(2, [Op.r(2)]),
+    Transaction(3, [Op.r(2), Op.delete(2), Op.r(2)]),
+], n_keys=2)
+CASES.append(case("H17 R4 regression: cross-tx INS+DEL no observable read of inserted value",
+                  "serializable", sk,
+                  point_reads={(0, 0): 0, (2, 0): None, (3, 0): None, (3, 2): None},
+                  start_ns={0: 0, 1: 2, 2: 4, 3: 6},
+                  commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

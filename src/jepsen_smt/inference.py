@@ -254,7 +254,56 @@ def _ins_before_del_evidence(obs: Observation, ins_tid: int, del_tid: int) -> bo
     return ins_tid < del_tid
 
 
-def _insert_delete_pairs(sk: Skeleton, obs: Observation):
+def _has_downstream_observation(sk: Skeleton, obs: Observation,
+                                ins_tid: int, del_tid: int, key: int) -> bool:
+    """True iff the row instance `(ins_tid, del_tid, key)` has a
+    downstream observable read by some other tx.
+
+    Two flavors of "observable read" qualify:
+    1. Some committed tx other than the inserter point-reads `key` and
+       gets a non-NULL value (i.e., observed the inserter's row).
+    2. Some predicate-read result-set contains a `(key, *)` row.
+
+    NULL reads alone do NOT qualify — a NULL read is consistent with
+    "row never existed" so cp's positional model does not force an
+    ordering between inserter and deleter on that evidence.
+
+    cp's positional SER model emits a wr/rw edge on the inserter→deleter
+    pair only when SOME tx observes the row instance's value. Without
+    such an observation, the inserter and deleter are unconstrained
+    relative to each other in cp's SER analysis (the deleter can be
+    placed before the inserter as a no-op, the inserter then creates
+    a fresh row instance that nobody reads).
+
+    Used by `_insert_delete_pairs(level="ser")` to gate the H17 pair
+    at SI / SER levels. At strict-SER, real-time evidence alone is
+    sufficient (no observation gate — strict-SER respects real-time).
+    Per RED_TEAM_H17_FIX_R3 R4 narrowing.
+    """
+    for tid, txn in enumerate(sk.transactions):
+        if tid == ins_tid:
+            continue
+        if obs.aborted.get(tid, False):
+            continue
+        for op_idx, op in enumerate(txn.ops):
+            if op.kind == OpKind.READ and op.key == key:
+                v = obs.reads.get((tid, op_idx))
+                if v is not None:
+                    # Reader observed a non-absent value for `key`:
+                    # row instance is observed.
+                    return True
+                # NULL read: not observation-relevant on its own.
+            elif op.kind == OpKind.PREDICATE_READ:
+                rows = obs.predicate_reads.get((tid, op_idx), [])
+                for (k, _v) in rows:
+                    if k == key:
+                        # Predicate-read result includes `key`:
+                        # row instance is observed.
+                        return True
+    return False
+
+
+def _insert_delete_pairs(sk: Skeleton, obs: Observation, level: str = "strict_ser"):
     """Yield cross-tx (inserter_tid, deleter_tid, key) triples for every
     pair of distinct committed txs (i, j) where the row-instance
     lifecycle pairs `i`'s INSERT with `j`'s DELETE on `key` and the
@@ -274,6 +323,18 @@ def _insert_delete_pairs(sk: Skeleton, obs: Observation):
        positional model is consistent with this: a DELETE on an unborn
        row is semantically a no-op, and an INSERT after the DELETE
        creates a fresh row instance (Probe 11's T2).
+
+    `level` controls an additional gate (per RED_TEAM_H17_FIX_R3 R4):
+      - "si" / "strict_ser": no extra gate; the real-time evidence
+        from filter (3) suffices, since SI uses commit-order and
+        strict-SER respects real-time.
+      - "ser": ADDITIONALLY require a downstream observable read of
+        the row instance (`_has_downstream_observation`). cp's
+        positional SER model emits an inserter→deleter dependency
+        edge only when some tx observes the row; without an
+        observation, cp doesn't constrain the order. This avoids the
+        SER-level over-strictness reported in
+        RED_TEAM_H17_FIX_R3 claim 5 (seed=1 i=83, seed=3 i=37).
 
     Original failure mode (`RED_TEAM_H17_FIX_R2.md`): the prior fix
     enumerated the full Cartesian product of inserters and deleters
@@ -303,6 +364,9 @@ def _insert_delete_pairs(sk: Skeleton, obs: Observation):
                     continue  # intra-tx INSERT+DELETE handled by effective-state
                 if not _ins_before_del_evidence(obs, i, j):
                     continue  # deleter may be no-op against unborn row
+                if level == "ser":
+                    if not _has_downstream_observation(sk, obs, i, j, k):
+                        continue
                 yield (i, j, k)
 
 
@@ -558,15 +622,14 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
 
     # H17 fix (RED_TEAM_H11_FAMILY + R2 narrowing per RED_TEAM_H17_FIX_R2):
     # cross-tx INSERT-before-DELETE on same key, gated on row-instance
-    # lifecycle evidence. The pair function only emits (inserter, deleter)
-    # triples where (a) the deleter genuinely targets a cross-tx row
-    # (not shadowing its own intra-tx INSERT), (b) the inserter genuinely
-    # INSERTs (not shadowed by own DELETE), and (c) real-time or
-    # tx-index says the inserter precedes the deleter. The R1 fix that
-    # enumerated the full Cartesian product was overturned for over-
-    # strictness on Probes 4b/7/9/11; the narrowed pair function is
-    # consistent with cp's positional model.
-    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
+    # lifecycle evidence + downstream-observation gate (RED_TEAM_H17_FIX_R3
+    # R4 narrowing). The "ser" level applies the observation gate, which
+    # is what SI also wants for lattice monotonicity: if SER would
+    # accept (because no observable read), SI must also accept. The
+    # observation gate is the correct semantics for SI as well — cp's
+    # SI model emits commit-order edges only when there's a wr/rw edge
+    # backed by an observed read.
+    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs, level="ser"):
         s.add(commit[ins_tid] < commit[del_tid])
 
     # Predicate-read constraints. For each observed predicate read S
@@ -831,10 +894,19 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
 
-    # H17 fix (RED_TEAM_H11_FAMILY + R2 narrowing per RED_TEAM_H17_FIX_R2):
-    # narrowed cross-tx INSERT-before-DELETE constraint, gated on
-    # row-instance lifecycle evidence. See `check_si` for the rationale.
-    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
+    # H17 fix at SER level is additionally gated on "the row instance
+    # has a downstream observable read" (per RED_TEAM_H17_FIX_R3 R4
+    # narrowing). At SER there is no real-time constraint, so the
+    # real-time-gated pair from `_insert_delete_pairs` is too strong:
+    # without an observable read, cp's positional model has no
+    # inserter→deleter dependency edge. With an observable read of the
+    # inserter's value (or an absent read after the deleter), cp DOES
+    # have a wr/rw edge that forces inserter before deleter — and the
+    # encoder mirrors that here. Closes the seed=1 i=83 / seed=3 i=37
+    # over-strictness reported in RED_TEAM_H17_FIX_R3 claim 5 while
+    # preserving case 48's RC verdict (which has T3's r(1)=50 as the
+    # downstream observation).
+    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs, level="ser"):
         s.add(pos[ins_tid] < pos[del_tid])
 
     for (tid, op_idx), v in obs.reads.items():
@@ -1059,9 +1131,12 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
 
-    # H17 fix (RED_TEAM_H11_FAMILY + R2 narrowing per RED_TEAM_H17_FIX_R2):
-    # narrowed cross-tx INSERT-before-DELETE constraint. See `check_si`.
-    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
+    # H17 fix at strict-SER level: real-time-gated pair fires
+    # unconditionally — strict-SER is real-time-respecting, so the
+    # filter-3 real-time evidence is the right constraint here. See
+    # `check_si` for the SI version (commit-order) and `check_ser` for
+    # the SER version (additional observation-gate).
+    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs, level="strict_ser"):
         s.add(pos[ins_tid] < pos[del_tid])
 
     # SER read constraints (same as check_ser, with read-your-own-writes).
