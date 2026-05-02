@@ -195,22 +195,91 @@ def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int
                 break
 
 
+def _is_genuine_cross_tx_deleter(sk: Skeleton, tid: int, key: int) -> bool:
+    """True if `tid` is a *genuine* cross-tx deleter of `key`: its DELETE
+    actually removes a row that some OTHER tx inserted, not just its own
+    intra-tx INSERT.
+
+    A tx that has BOTH an INSERT and a DELETE of `key` (in any order
+    yielding effective DELETE_SENTINEL — i.e., INSERT then DELETE) is
+    NOT a genuine cross-tx deleter: the DELETE consumed only its own
+    INSERT, leaving cross-tx state untouched. PG semantically: such a
+    tx is a no-op cross-tx for that key.
+
+    Pre-rework, `_insert_delete_pairs` paired such tx-as-deleter with
+    other inserters, generating false-positive cycles on Probes 4b/7/9
+    (RED_TEAM_H17_FIX_R2.md).
+    """
+    for op in sk.transactions[tid].ops:
+        if op.kind == OpKind.INSERT and op.key == key:
+            return False
+    return True
+
+
+def _is_genuine_cross_tx_inserter(sk: Skeleton, tid: int, key: int) -> bool:
+    """True if `tid` is a *genuine* cross-tx inserter of `key`: it has an
+    INSERT op of `key` AND its effective committed state is a non-sentinel
+    value (the INSERT survived intra-tx).
+
+    A tx with [INSERT(k,v), DELETE(k)] is NOT a genuine cross-tx
+    inserter: its INSERT was shadowed intra-tx, leaving DELETE_SENTINEL
+    as effective state — cross-tx invisible.
+    """
+    if _tx_effective_state(sk, tid, key) == DELETE_SENTINEL:
+        return False
+    for op in sk.transactions[tid].ops:
+        if op.kind == OpKind.INSERT and op.key == key:
+            return True
+    return False
+
+
+def _ins_before_del_evidence(obs: Observation, ins_tid: int, del_tid: int) -> bool:
+    """True iff the system has positive evidence that `ins_tid` precedes
+    `del_tid` (in the row-instance lifecycle sense): either real-time
+    `commit_ns[ins_tid] < start_ns[del_tid]`, or — when real-time is
+    unavailable — tx-index `ins_tid < del_tid` (process-order fallback).
+
+    The H17 constraint is fired only when this evidence holds. Without
+    evidence, we treat the deleter as potentially deleting a not-yet-
+    inserted row (a no-op DELETE), per cp's positional model.
+
+    This is the per-row-instance analog of the over-strict Cartesian-
+    product H17 fix that was overturned in `RED_TEAM_H17_FIX_R2.md`.
+    """
+    ci = obs.commit_ns.get(ins_tid) if obs.commit_ns else None
+    sj = obs.start_ns.get(del_tid) if obs.start_ns else None
+    if ci is not None and sj is not None:
+        return ci < sj
+    # Fallback: tx-index process order.
+    return ins_tid < del_tid
+
+
 def _insert_delete_pairs(sk: Skeleton, obs: Observation):
     """Yield cross-tx (inserter_tid, deleter_tid, key) triples for every
-    pair of distinct committed txs (i, j) where i has an INSERT op of
-    `key` and j's effective committed state for `key` is DELETE_SENTINEL.
+    pair of distinct committed txs (i, j) where the row-instance
+    lifecycle pairs `i`'s INSERT with `j`'s DELETE on `key` and the
+    system has evidence that `i` precedes `j`.
 
-    Per H17 / RED_TEAM_H11_FAMILY: the SMT encoders for SI/SER/strict-SER
-    permitted DELETE-before-INSERT serial orders for the same key cross-tx,
-    treating the DELETE as a no-op on the not-yet-inserted row. cp's
-    closed-predicate model rejects these orderings (G-single-item) by
-    treating inserts/deletes positionally. We patch the gap by forcing
-    `pos[inserter] < pos[deleter]` (SER/strict-SER) or
-    `commit[inserter] < commit[deleter]` (SI) for every such pair.
+    Pairing is row-instance-aware (per the recommendation in
+    `RED_TEAM_H17_FIX_R2.md`):
 
-    Intra-tx INSERT-then-DELETE chains are NOT emitted: the round-5/6
-    `_tx_effective_state` fix already collapses those to an effective
-    DELETE for the same tx. Only cross-tx pairs (i != j) are returned.
+    1. The deleter `j` must be a *genuine* cross-tx deleter — its DELETE
+       isn't shadowing its own intra-tx INSERT (Probe 4b/7/9 fix).
+    2. The inserter `i` must be a *genuine* cross-tx inserter — its
+       INSERT survived intra-tx (didn't get shadowed by an own DELETE).
+    3. Real-time (or tx-index fallback) must place the inserter before
+       the deleter (`commit_ns[i] < start_ns[j]`). Without this evidence,
+       the deleter's DELETE may be a no-op against a not-yet-existing
+       row, so no constraint fires (Probe 11 / case 18 fix). cp's
+       positional model is consistent with this: a DELETE on an unborn
+       row is semantically a no-op, and an INSERT after the DELETE
+       creates a fresh row instance (Probe 11's T2).
+
+    Original failure mode (`RED_TEAM_H17_FIX_R2.md`): the prior fix
+    enumerated the full Cartesian product of inserters and deleters
+    and constrained every pair, conflating distinct row-instance
+    lifecycles (Probe 11) with intra-tx-shadowed DELETEs (Probe 4b)
+    and DELETE-before-INSERT no-ops (case 18).
 
     Aborted txs are filtered by the underlying helpers.
     """
@@ -223,13 +292,17 @@ def _insert_delete_pairs(sk: Skeleton, obs: Observation):
             if op.kind in (OpKind.INSERT, OpKind.DELETE):
                 keys.add(op.key)
     for k in keys:
-        inserters = list(_inserters_of_key(sk, obs, k, exclude_tid=-1))
+        inserters = [t for t in _inserters_of_key(sk, obs, k, exclude_tid=-1)
+                     if _is_genuine_cross_tx_inserter(sk, t, k)]
         deleters = [tid for (tid, val) in _writers_of_key(sk, obs, k, exclude_tid=-1)
-                    if val == DELETE_SENTINEL]
+                    if val == DELETE_SENTINEL
+                    and _is_genuine_cross_tx_deleter(sk, tid, k)]
         for i in inserters:
             for j in deleters:
                 if i == j:
                     continue  # intra-tx INSERT+DELETE handled by effective-state
+                if not _ins_before_del_evidence(obs, i, j):
+                    continue  # deleter may be no-op against unborn row
                 yield (i, j, k)
 
 
@@ -483,14 +556,16 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
                 s.add(z3.Not(z3.And(start[i] < commit[k],
                                     start[k] < commit[i])))
 
-    # H17 fix (RED_TEAM_H11_FAMILY): cross-tx INSERT-before-DELETE on
-    # same key. Without this, the SI encoder admits commit orders where
-    # a deleter precedes an inserter, treating the DELETE of the not-yet-
-    # inserted row as a no-op. cp's positional inserter/deleter model
-    # correctly rejects such orderings; we match by forcing
-    # commit[inserter] < commit[deleter] for every cross-tx pair.
-    # Intra-tx INSERT-then-DELETE chains are skipped (handled by
-    # `_tx_effective_state`).
+    # H17 fix (RED_TEAM_H11_FAMILY + R2 narrowing per RED_TEAM_H17_FIX_R2):
+    # cross-tx INSERT-before-DELETE on same key, gated on row-instance
+    # lifecycle evidence. The pair function only emits (inserter, deleter)
+    # triples where (a) the deleter genuinely targets a cross-tx row
+    # (not shadowing its own intra-tx INSERT), (b) the inserter genuinely
+    # INSERTs (not shadowed by own DELETE), and (c) real-time or
+    # tx-index says the inserter precedes the deleter. The R1 fix that
+    # enumerated the full Cartesian product was overturned for over-
+    # strictness on Probes 4b/7/9/11; the narrowed pair function is
+    # consistent with cp's positional model.
     for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
         s.add(commit[ins_tid] < commit[del_tid])
 
@@ -756,9 +831,9 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
 
-    # H17 fix (RED_TEAM_H11_FAMILY): cross-tx INSERT-before-DELETE on
-    # same key. See `check_si` for the rationale; this is the SER
-    # analog using `pos[]`.
+    # H17 fix (RED_TEAM_H11_FAMILY + R2 narrowing per RED_TEAM_H17_FIX_R2):
+    # narrowed cross-tx INSERT-before-DELETE constraint, gated on
+    # row-instance lifecycle evidence. See `check_si` for the rationale.
     for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
         s.add(pos[ins_tid] < pos[del_tid])
 
@@ -984,8 +1059,8 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
 
-    # H17 fix (RED_TEAM_H11_FAMILY): cross-tx INSERT-before-DELETE on
-    # same key. See `check_si` for the rationale.
+    # H17 fix (RED_TEAM_H11_FAMILY + R2 narrowing per RED_TEAM_H17_FIX_R2):
+    # narrowed cross-tx INSERT-before-DELETE constraint. See `check_si`.
     for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
         s.add(pos[ins_tid] < pos[del_tid])
 
