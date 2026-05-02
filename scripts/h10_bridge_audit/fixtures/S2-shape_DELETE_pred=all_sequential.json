@@ -1,0 +1,70 @@
+{
+  "transactions": [
+    {
+      "tid": 0,
+      "aborted": false,
+      "start_ns": 0,
+      "commit_ns": 1,
+      "ops": [
+        {
+          "kind": "pr",
+          "key": null,
+          "value": null,
+          "observed": null,
+          "predicate": [
+            "all"
+          ]
+        }
+      ]
+    },
+    {
+      "tid": 1,
+      "aborted": false,
+      "start_ns": 2,
+      "commit_ns": 3,
+      "ops": [
+        {
+          "kind": "delete",
+          "key": 0,
+          "value": null,
+          "observed": null
+        }
+      ]
+    },
+    {
+      "tid": 2,
+      "aborted": false,
+      "start_ns": 4,
+      "commit_ns": 5,
+      "ops": [
+        {
+          "kind": "pr",
+          "key": null,
+          "value": null,
+          "observed": null,
+          "predicate": [
+            "all"
+          ]
+        }
+      ]
+    }
+  ],
+  "predicate_reads": {
+    "0/0": [
+      [
+        0,
+        0
+      ],
+      [
+        1,
+        0
+      ]
+    ],
+    "2/0": [
+      [
+        1,
+        0
+      ]
+    ]
+  }
+}

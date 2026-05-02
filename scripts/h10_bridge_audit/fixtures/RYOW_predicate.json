@@ -1,0 +1,37 @@
+{
+  "transactions": [
+    {
+      "tid": 0,
+      "aborted": false,
+      "start_ns": 0,
+      "commit_ns": 1,
+      "ops": [
+        {
+          "kind": "w",
+          "key": 0,
+          "value": 100,
+          "observed": null
+        },
+        {
+          "kind": "pr",
+          "key": null,
+          "value": null,
+          "observed": null,
+          "predicate": [
+            "neq",
+            "v",
+            0
+          ]
+        }
+      ]
+    }
+  ],
+  "predicate_reads": {
+    "0/1": [
+      [
+        0,
+        100
+      ]
+    ]
+  }
+}
