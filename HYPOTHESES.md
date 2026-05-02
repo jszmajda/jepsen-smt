@@ -699,6 +699,44 @@ Per-team Round 2 disposition:
   audit cases for F3/F5 robustness probes, optionally add a small
   fuzzer-driven differential against the bridge.
 
+### Phase 1 outcome — Round 4 (+R5 for Team B) (2026-05-02)
+
+Phase 1 substrate hardening CLOSED. All four teams' fixes survived their
+final R-attacks with empirical verification. Boundary corpus 58/58 post-merge.
+
+Per-team Phase 1 final status:
+- **Team A — CLOSED.** R4 Option B (added 4th filter `_has_downstream_observation`)
+  closes the 2/4 over-strict cases at SER level without breaking case 48.
+  R4 red-team SUPPORTS. Lattice 0 inversions on 125,000 cases. Mutation
+  tests confirm filter 4 is load-bearing. Residual: cases 52/53 cp says
+  strict-ser, encoder says ser — re-framed by red-team as cp under-detection,
+  not encoder over-strictness. Backlog.
+- **Team B — CLOSED via R5.** R4 fix OVERTURNED on three findings (false
+  brute-force claim, RC regression on aborted-inserter, widened RYOW gap).
+  R5 addressed all three: propagated H18 precondition to `check_rc`,
+  added `_own_preceding_write_conditional` for reader-side RYOW, extended
+  `_source_constraint_*` for cross-tx pure-WRITE-on-initially-populated
+  with DELETE-eff-no-op. R5 red-team SUPPORTS — verified literally:
+  brute-force seeds 1-5 × n=1500 = 7500 cases 0 under-strict; seeds 11-30
+  additional 30,000 cases 0 under-strict; N=6 and N=7 stress (4,000) 0
+  under-strict. Three new corpus cases (54-58 numbering after merge).
+- **Team C — CLOSED at R3.** No R4.
+- **Team D — CLOSED with backlog.** R4 closed F1/F4/F3/F4-docstring;
+  R4 red-team SUPPORTS. One escalation worth tracking: F1 lint
+  `case`/`condp` evasion is concrete-not-academic — `case` already used
+  3x in classify.clj; AST-based check needed long-term. Backlog.
+
+Process finding (Team B R5 red-team): the shared venv's editable install
+points at one specific worktree, causing false DIFFs in other worktrees
+without `PYTHONPATH` override. Reinstalled to point at main post-merge.
+
+H18 status: SUPPORTED + FIXED. The pure-WRITE-on-insertable-keys soundness
+gap and the related Bug A (case 24 strict-SER false-negative) are both
+closed. The fix composes correctly with R5/R6 PG-UPDATE-no-op and R3 H17
+narrowing. Property tests verified literally per seed-set discipline.
+
+**Phase 2 GATE: GREEN.** Proceed to Team E.
+
 ### Round 3 outcome (2026-05-02)
 
 All four E3 + R3 cycles complete; outputs merged onto main; boundary corpus
