@@ -195,6 +195,44 @@ def _inserters_of_key(sk: Skeleton, obs: Observation, key: int, exclude_tid: int
                 break
 
 
+def _insert_delete_pairs(sk: Skeleton, obs: Observation):
+    """Yield cross-tx (inserter_tid, deleter_tid, key) triples for every
+    pair of distinct committed txs (i, j) where i has an INSERT op of
+    `key` and j's effective committed state for `key` is DELETE_SENTINEL.
+
+    Per H17 / RED_TEAM_H11_FAMILY: the SMT encoders for SI/SER/strict-SER
+    permitted DELETE-before-INSERT serial orders for the same key cross-tx,
+    treating the DELETE as a no-op on the not-yet-inserted row. cp's
+    closed-predicate model rejects these orderings (G-single-item) by
+    treating inserts/deletes positionally. We patch the gap by forcing
+    `pos[inserter] < pos[deleter]` (SER/strict-SER) or
+    `commit[inserter] < commit[deleter]` (SI) for every such pair.
+
+    Intra-tx INSERT-then-DELETE chains are NOT emitted: the round-5/6
+    `_tx_effective_state` fix already collapses those to an effective
+    DELETE for the same tx. Only cross-tx pairs (i != j) are returned.
+
+    Aborted txs are filtered by the underlying helpers.
+    """
+    # Collect candidate keys: every key any committed tx INSERTs or DELETEs.
+    keys = set()
+    for tid, txn in enumerate(sk.transactions):
+        if obs.aborted.get(tid, False):
+            continue
+        for op in txn.ops:
+            if op.kind in (OpKind.INSERT, OpKind.DELETE):
+                keys.add(op.key)
+    for k in keys:
+        inserters = list(_inserters_of_key(sk, obs, k, exclude_tid=-1))
+        deleters = [tid for (tid, val) in _writers_of_key(sk, obs, k, exclude_tid=-1)
+                    if val == DELETE_SENTINEL]
+        for i in inserters:
+            for j in deleters:
+                if i == j:
+                    continue  # intra-tx INSERT+DELETE handled by effective-state
+                yield (i, j, k)
+
+
 def _is_initially_populated(sk: Skeleton, key: int) -> bool:
     """True if key exists in the universe at history start with value 0.
     False if (a) some tx INSERTs the key (so the harness skips
@@ -444,6 +482,17 @@ def check_si(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
             if shared:
                 s.add(z3.Not(z3.And(start[i] < commit[k],
                                     start[k] < commit[i])))
+
+    # H17 fix (RED_TEAM_H11_FAMILY): cross-tx INSERT-before-DELETE on
+    # same key. Without this, the SI encoder admits commit orders where
+    # a deleter precedes an inserter, treating the DELETE of the not-yet-
+    # inserted row as a no-op. cp's positional inserter/deleter model
+    # correctly rejects such orderings; we match by forcing
+    # commit[inserter] < commit[deleter] for every cross-tx pair.
+    # Intra-tx INSERT-then-DELETE chains are skipped (handled by
+    # `_tx_effective_state`).
+    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
+        s.add(commit[ins_tid] < commit[del_tid])
 
     # Predicate-read constraints. For each observed predicate read S
     # by tx i, for every key k: if (k, V) ∈ S then visible value of k
@@ -707,6 +756,12 @@ def check_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, str]:
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
 
+    # H17 fix (RED_TEAM_H11_FAMILY): cross-tx INSERT-before-DELETE on
+    # same key. See `check_si` for the rationale; this is the SER
+    # analog using `pos[]`.
+    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
+        s.add(pos[ins_tid] < pos[del_tid])
+
     for (tid, op_idx), v in obs.reads.items():
         if obs.aborted.get(tid, False):
             continue
@@ -928,6 +983,11 @@ def check_strict_ser(obs: Observation, timeout_ms: int = 5000) -> tuple[bool, st
     for i in range(N):
         s.add(pos[i] >= 0, pos[i] < N)
     s.add(z3.Distinct(*pos))
+
+    # H17 fix (RED_TEAM_H11_FAMILY): cross-tx INSERT-before-DELETE on
+    # same key. See `check_si` for the rationale.
+    for (ins_tid, del_tid, _k) in _insert_delete_pairs(sk, obs):
+        s.add(pos[ins_tid] < pos[del_tid])
 
     # SER read constraints (same as check_ser, with read-your-own-writes).
     for (tid, op_idx), v in obs.reads.items():
