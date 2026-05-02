@@ -235,8 +235,18 @@ cases agree on the row-validity sub-property; 0 divergences. Cases
 where E13 says `(none)` for cross-tx reasons (writer-enum, real-time)
 remain out-of-scope per A5's framing-gap finding — the property test
 is honestly scoped to the row-validity sub-property both classifiers
-must agree on. A4/A6/A8 (open-K ForAll, recursion, mod predicate) are
-explicitly out of scope this round.
+must agree on. The following R1 findings remain unaddressed and are
+explicitly out of scope this round:
+- A4 (`cross_snapshot_intersect` referenced-but-not-implemented;
+  cosmetic);
+- A5 (parallel-solver framing gap; acknowledged inline in the
+  property test docstring, which scopes itself to the
+  row-validity sub-property both classifiers must agree on);
+- A6 (RecursionError at long intersect chains; ~N=1000 limit);
+- A8 (mod/like predicate vocabulary missing); and
+- A9 (`universal_emptiness_check(K=None)` answers a weaker
+  "predicate satisfiable" question instead of the open-K
+  ForAll-style "VSet empty in snapshot" question).
 **Round-1 status (preserved for context):** PARTIALLY SUPPORTED with concrete soundness bug.
 **Evidence:** `src/jepsen_smt/vset.py` implements predicate algebra with
 `intersect`, `union`, `complement`, `project`, `narrow`,

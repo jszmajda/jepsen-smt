@@ -62,23 +62,60 @@ def row_validity_via_vset(predicate, rows) -> bool:
     This is exactly the question E13 surfaces for "(none)" cases
     where the only impossibility is a malformed row in the result-set.
     Cross-tx writer enumeration / start_ns / commit_ns are NOT
-    relevant to this question — both checkers must agree."""
+    relevant to this question — both checkers must agree.
+
+    R3 fix: detect duplicate keys with conflicting values up-front.
+    `forced = dict(rows)` would silently collapse `[(0, 5), (0, 7)]` to
+    `{0: 7}`, masking a row that the python ground truth correctly
+    rejects (or accepts) per-row. A predicate-read result-set with two
+    distinct values for the same key is itself impossible under SI's
+    snapshot semantics (one snapshot, one value per key) — so we surface
+    such a result as VSet-INVALID, matching the per-row python
+    evaluation only when py also rejects, and otherwise correctly
+    flagging the snapshot-impossibility. We compute the per-row truth
+    value separately rather than dict-collapsing rows."""
     if not rows:
         # Vacuously SAT: no rows to validate.
         return True
-    keys = tuple(sorted({k for (k, _) in rows}))
-    # Force the snapshot to bind exactly the rows we're validating.
-    forced = {k: v for (k, v) in rows}
-    snap = Snapshot(name=f"validate", forced=forced, initial_zero=False)
+    # Detect duplicate-key entries with conflicting values. Such a
+    # result-set is internally inconsistent (one snapshot cannot bind a
+    # key to two values), so VSet narrowing must say UNSAT.
+    seen: dict = {}
+    for (k, v) in rows:
+        if k in seen and seen[k] != v:
+            # Two distinct values for the same key in the snapshot.
+            # The narrowing would be UNSAT regardless of the predicate.
+            return False
+        seen[k] = v
+    keys = tuple(sorted(seen.keys()))
+    # Force the snapshot to bind exactly the (deduped) rows we're
+    # validating. After the duplicate-conflict check above, `seen`
+    # holds the canonical (k, v) bindings.
+    snap = Snapshot(name=f"validate", forced=dict(seen), initial_zero=False)
     vs = make_vset(predicate, snap, key_universe=keys)
-    n = vs.narrow(rows, complete=False)
+    # Pass the deduped rows to narrow, not the originals — duplicate
+    # entries with the same value are redundant but harmless; the
+    # earlier check already rejected conflicting duplicates.
+    n = vs.narrow(tuple(seen.items()), complete=False)
     return n.is_consistent()
 
 
 def row_validity_via_python(predicate, rows) -> bool:
     """Ground truth: simply evaluate the predicate against each row
     via py_eval. Used to confirm the VSet path agrees with direct
-    Python evaluation."""
+    Python evaluation.
+
+    R3: also detect duplicate-key conflicts (the same key appearing
+    twice with different values). Under SI's snapshot semantics, a
+    single snapshot can bind a key to only one value, so such a
+    result-set is impossible regardless of the predicate. We surface
+    this as False to match the VSet path's UNSAT verdict on the same
+    input."""
+    seen: dict = {}
+    for (k, v) in rows:
+        if k in seen and seen[k] != v:
+            return False
+        seen[k] = v
     return all(py_eval(predicate, k, v) for (k, v) in rows)
 
 
@@ -161,6 +198,102 @@ def regression_a2_initial_zero_observable() -> tuple[bool, str]:
                    f"(want True), initial_zero=False empty={e_f} (want False)")
 
 
+def regression_r3_duplicate_key_rows() -> tuple[bool, str]:
+    """Round-3 regression: row_validity_via_vset previously built
+    `forced = {k: v for (k, v) in rows}`, silently collapsing duplicate
+    keys to the last entry. The red-team R2 witness was
+    `pred=(all), rows=[(0,5),(0,7)]` — py says True, vset says False.
+    Post-fix, both checkers must agree by treating duplicate-key
+    conflicts as snapshot-impossible (False).
+
+    Two sub-cases:
+      (a) Conflicting duplicates → both False (snapshot-impossible).
+      (b) Identical duplicates → both True if predicate matches
+          (`(all)` always matches, so dups with the same value are
+          redundant but consistent)."""
+    # Sub-case (a): the red-team witness.
+    pred_all = ("all",)
+    rows_conflict = [(0, 5), (0, 7)]
+    py_a = row_validity_via_python(pred_all, rows_conflict)
+    vs_a = row_validity_via_vset(pred_all, rows_conflict)
+    if py_a is not False or vs_a is not False:
+        return False, (f"REGRESSION sub-case (a): conflicting dup rows "
+                       f"py={py_a}, vset={vs_a}, want both False")
+    # Sub-case (b): identical duplicates should be benign.
+    rows_identical = [(0, 5), (0, 5)]
+    py_b = row_validity_via_python(pred_all, rows_identical)
+    vs_b = row_validity_via_vset(pred_all, rows_identical)
+    if py_b is not True or vs_b is not True:
+        return False, (f"REGRESSION sub-case (b): identical dup rows "
+                       f"py={py_b}, vset={vs_b}, want both True")
+    # Sub-case (c): conflicting dups under a more restrictive predicate
+    # — agreement on False either way.
+    pred_eq = ("eq", "v", 5)
+    py_c = row_validity_via_python(pred_eq, rows_conflict)
+    vs_c = row_validity_via_vset(pred_eq, rows_conflict)
+    if py_c != vs_c or py_c is not False:
+        return False, (f"REGRESSION sub-case (c): conflicting dup under "
+                       f"eq predicate py={py_c}, vset={vs_c}, want both False")
+    return True, ("OK ((all) conflict-dup → both False; identical-dup → "
+                  "both True; eq-pred conflict-dup → both False)")
+
+
+def regression_r3_k_empty_complete_raises() -> tuple[bool, str]:
+    """Round-3 regression: narrow(complete=True) with key_universe=()
+    and observed_rows that introduce keys outside the universe must
+    raise ValueError. The R1 A3 guard handled K=None only; K=() was a
+    silent bypass per RED_TEAM_H15_VSET_R2 finding 5.
+
+    Sub-cases:
+      (a) K=(), complete=True, rows=[(0, 7)] → must raise (key 0 OOB)
+      (b) K=(), complete=True, rows=[]      → vacuous OK (no rows)
+      (c) K=(0,), complete=True, rows=[(0, 7)] → OK (key 0 in universe)
+      (d) K=(), complete=False, rows=[(0, 7)] → OK (presence-only;
+          complete-promise not made)"""
+    from jepsen_smt.vset import Snapshot, make_vset
+    snap = Snapshot(name="r3_k_empty", initial_zero=False)
+    # (a) K=() + rows outside universe + complete=True → must raise.
+    A = make_vset(("eq", "v", 7), snap, key_universe=())
+    try:
+        A.narrow([(0, 7)], complete=True)
+    except ValueError:
+        pass
+    else:
+        return False, ("REGRESSION (a): K=() complete=True with "
+                       "rows=[(0,7)] did not raise ValueError")
+    # (b) K=() + no rows + complete=True → vacuous OK.
+    try:
+        n_b = A.narrow([], complete=True)
+        if not n_b.is_consistent():
+            return False, ("REGRESSION (b): K=() complete=True with "
+                           "rows=[] is not consistent")
+    except ValueError:
+        return False, ("REGRESSION (b): K=() complete=True with "
+                       "rows=[] should not raise (vacuous)")
+    # (c) K=(0,) + rows=[(0, 7)] + complete=True → OK.
+    snap2 = Snapshot(name="r3_k_one", initial_zero=False)
+    B = make_vset(("eq", "v", 7), snap2, key_universe=(0,))
+    try:
+        n_c = B.narrow([(0, 7)], complete=True)
+        if not n_c.is_consistent():
+            return False, ("REGRESSION (c): K=(0,) complete=True with "
+                           "rows=[(0,7)] is not consistent")
+    except ValueError as e:
+        return False, f"REGRESSION (c): unexpected ValueError: {e}"
+    # (d) K=() + complete=False + rows=[(0, 7)] → OK (presence-only).
+    snap3 = Snapshot(name="r3_k_partial", initial_zero=False)
+    C = make_vset(("eq", "v", 7), snap3, key_universe=())
+    try:
+        n_d = C.narrow([(0, 7)], complete=False)
+        if not n_d.is_consistent():
+            return False, ("REGRESSION (d): K=() complete=False with "
+                           "rows=[(0,7)] is not consistent")
+    except ValueError as e:
+        return False, f"REGRESSION (d): unexpected ValueError: {e}"
+    return True, ("OK (K=() complete=True+rows raises; K=() empty rows "
+                  "vacuous; K=(0,) admits rows; complete=False bypass)")
+
+
 def regression_a3_open_k_complete_raises() -> tuple[bool, str]:
     """Round-1 A3 regression: `narrow(complete=True)` with
     `key_universe=None` previously fell through silently, returning a
@@ -192,7 +325,13 @@ def main() -> int:
     print(f"  A2 initial_zero observable: {'PASS' if a2_ok else 'FAIL'}  {a2_msg}")
     a3_ok, a3_msg = regression_a3_open_k_complete_raises()
     print(f"  A3 open-K complete=True raises: {'PASS' if a3_ok else 'FAIL'}  {a3_msg}")
-    regression_pass = a1_ok and a2_ok and a3_ok
+    print()
+    print("Round-3 regression tests:")
+    r3a_ok, r3a_msg = regression_r3_duplicate_key_rows()
+    print(f"  R3 duplicate-key rows agreement: {'PASS' if r3a_ok else 'FAIL'}  {r3a_msg}")
+    r3b_ok, r3b_msg = regression_r3_k_empty_complete_raises()
+    print(f"  R3 K=() complete=True raises:    {'PASS' if r3b_ok else 'FAIL'}  {r3b_msg}")
+    regression_pass = a1_ok and a2_ok and a3_ok and r3a_ok and r3b_ok
     print()
 
     in_scope = 0
