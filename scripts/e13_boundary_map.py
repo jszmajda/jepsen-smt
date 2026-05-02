@@ -684,6 +684,61 @@ CASES.append(case("H18 widened (insertable key, pure-WRITE, value 99)",
                   start_ns={0: 0, 1: 2, 2: 4},
                   commit_ns={0: 1, 1: 3, 2: 5}))
 
+# 54. RC propagation regression (per RED_TEAM_H18_FIX.md finding 2):
+#     T0:INSERT(0,1) ABORTED; T1:WRITE(0,2); T2:r(0)=2. Pre-R5: post-H18
+#     widening of `_writers_of_key_value` yielded T1 as a pure-WRITE
+#     writer regardless of inserter status, so `check_rc` accepted
+#     (no inserter check at line 591) — UNDER-STRICT BUG. SI/SER/strict
+#     correctly reject via `_source_constraint_*` which gates on
+#     `_insert_effective_set`. R5 fix: propagate the H18 precondition
+#     to RC by gating pure-WRITE-only matching writers on inserter
+#     existence.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1), Op.abort()]),
+    Transaction(1, [Op.w(0, 2)]),
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18-R5 aborted inserter + pure-WRITE + read=value",
+                  "(none)", sk,
+                  point_reads={(2, 0): 2},
+                  aborted={0: True, 1: False, 2: False},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
+
+# 55. Symmetric reader-side RYOW gap (per RED_TEAM_H18_FIX.md finding
+#     3): T0:INSERT(0,1); T1:[w(0,2), r(0)=1]. T1 has its own
+#     pure-WRITE on insertable, then reads 1 (T0's value). Under T0<T1
+#     reader's WRITE is effective and RYOW requires r(0)=2; under
+#     T1<T0 reader's WRITE no-ops and r(0)=NULL. r(0)=1 is unrealizable
+#     in any commit order. Pre-R5 encoder accepted strict-SER because
+#     `_own_preceding_write` returns None in-isolation and H18-widened
+#     `_writers_of_key_value` admitted T0 as a spurious source. R5 fix:
+#     `_own_preceding_write_conditional` detects pure-WRITE-on-
+#     insertable readers and rejects when read != own write value.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18-R5 reader-side pure-WRITE-on-insertable RYOW",
+                  "(none)", sk,
+                  point_reads={(1, 1): 1},
+                  start_ns={0: 0, 1: 2},
+                  commit_ns={0: 1, 1: 3}))
+
+# 56. Sanity check (R5): same shape as 55 but reader's read matches own
+#     pure-WRITE. T0:INSERT(0,1); T1:[w(0,2), r(0)=2]. Under T0<T1 the
+#     WRITE is effective and RYOW gives r(0)=2 — strict-serializable.
+#     Confirms the R5 fix doesn't over-restrict the legitimate case.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18-R5 reader-side pure-WRITE RYOW satisfied (sanity)",
+                  "strict-serializable", sk,
+                  point_reads={(1, 1): 2},
+                  start_ns={0: 0, 1: 2},
+                  commit_ns={0: 1, 1: 3}))
+
 
 def normalize(s):
     """Map full consistency-level names to short labels. Keep `s-ser` and

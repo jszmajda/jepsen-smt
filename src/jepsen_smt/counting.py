@@ -98,7 +98,9 @@ from .inference import (
     _full_key_universe,
     _inserters_of_key,
     _is_initially_populated,
+    _own_preceding_is_pure_write,
     _own_preceding_write,
+    _own_preceding_write_conditional,
     _tx_effective_state,
     _validate_no_sentinel_leak,
     _writers_of_key,
@@ -279,8 +281,42 @@ def _build_ser_solver(obs: Observation, timeout_ms: int = 5000):
             continue
         if own_v is not None:
             if own_v == v:
+                # Per RED_TEAM_H18_FIX.md finding 3 (extended): pure-
+                # WRITE on initially-populated key is no-op'd by any
+                # cross-tx DELETE-effective writer preceding reader.
+                if (own_v != DELETE_SENTINEL
+                        and _is_initially_populated(sk, op.key)
+                        and _own_preceding_is_pure_write(sk, tid, op_idx, op.key)):
+                    writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+                    for (w_tid, w_val) in writers_of_key:
+                        if w_val == DELETE_SENTINEL:
+                            s.add(pos[w_tid] >= pos[tid])
                 continue
             s.add(z3.BoolVal(False))
+            continue
+        # Reader-side RYOW gap (per RED_TEAM_H18_FIX.md finding 3).
+        own_v_cond = _own_preceding_write_conditional(sk, tid, op_idx, op.key)
+        if own_v_cond is not None:
+            if own_v_cond != v:
+                s.add(z3.BoolVal(False))
+                continue
+            ie = _insert_effective_set(sk, obs, op.key, tid)
+            if not ie:
+                s.add(z3.BoolVal(False))
+                continue
+            writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            delete_eff = [m for (m, val) in writers_of_key
+                          if val == DELETE_SENTINEL]
+            insert_options = []
+            for i in ie:
+                sub = [pos[i] < pos[tid]]
+                for m in delete_eff:
+                    if m == i:
+                        continue
+                    sub.append(z3.Or(pos[m] <= pos[i],
+                                     pos[m] >= pos[tid]))
+                insert_options.append(z3.And(*sub))
+            s.add(z3.Or(*insert_options))
             continue
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
         insert_eff = _insert_effective_set(sk, obs, op.key, tid)
@@ -902,8 +938,40 @@ def _build_si_solver(obs: Observation, timeout_ms: int = 5000):
             continue
         if own_v is not None:
             if own_v == v:
+                # Per RED_TEAM_H18_FIX.md finding 3 (extended).
+                if (own_v != DELETE_SENTINEL
+                        and _is_initially_populated(sk, op.key)
+                        and _own_preceding_is_pure_write(sk, tid, op_idx, op.key)):
+                    writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+                    for (w_tid, w_val) in writers_of_key:
+                        if w_val == DELETE_SENTINEL:
+                            s.add(commit[w_tid] >= start[tid])
                 continue
             s.add(z3.BoolVal(False))
+            continue
+        # Reader-side RYOW gap (per RED_TEAM_H18_FIX.md finding 3).
+        own_v_cond = _own_preceding_write_conditional(sk, tid, op_idx, op.key)
+        if own_v_cond is not None:
+            if own_v_cond != v:
+                s.add(z3.BoolVal(False))
+                continue
+            ie = _insert_effective_set(sk, obs, op.key, tid)
+            if not ie:
+                s.add(z3.BoolVal(False))
+                continue
+            writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
+            delete_eff = [m for (m, val) in writers_of_key
+                          if val == DELETE_SENTINEL]
+            insert_options = []
+            for i in ie:
+                sub = [commit[i] < start[tid]]
+                for m in delete_eff:
+                    if m == i:
+                        continue
+                    sub.append(z3.Or(commit[m] <= commit[i],
+                                     commit[m] >= start[tid]))
+                insert_options.append(z3.And(*sub))
+            s.add(z3.Or(*insert_options))
             continue
         writers_of_key = list(_writers_of_key(sk, obs, op.key, tid))
         insert_eff = _insert_effective_set(sk, obs, op.key, tid)
