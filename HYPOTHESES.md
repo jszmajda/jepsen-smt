@@ -16,17 +16,38 @@ ones get updated as evidence accumulates or red-teams attack them.
 ## Central thesis
 
 ### H0 — SMT-based set-theoretic inference can push past Elle's graph-cycle algorithms on Adya's isolation-inference problem
-**Status:** SUPPORTED (with precisely characterized boundary)
-**Evidence:**
-- 12/12 textbook-correct on the boundary corpus (`scripts/e13_boundary_map.py`)
-- Fair head-to-head with Elle's `closed-predicate`: agreement on 7/8
-  supported cases; one principled disagreement (intra-tx value-phantom
-  under `:true`, where E13 correctly applies PL-2L semantics that
-  closed-predicate's membership-only definition misses)
-- 4/12 boundary cases lie outside Elle's predicate language entirely
-  (neq, gt, lt, range, in_set) — only E13 gives a verdict
-**Caveats:** Boundary corpus is team-designed; statistical-scale
-evidence on independent corpora is the next step.
+**Status:** WEAKENED (2026-05-02) — re-stated below as H0'.
+**Original framing & evidence:**
+- 47/47 textbook-correct on the boundary corpus
+- Fair head-to-head with Elle's `closed-predicate`: agreement on every
+  supported case except 2 documented divergences (value-phantom under
+  `:true`, lost-row anomaly)
+- Predicates outside cp's language (neq, gt, lt, range, in_set) — only
+  E13 gives a verdict
+- Lattice property test + relabel differential: 0 violations / 10 000+
+  cases each
+- 13-round adversarial red-team: converged at round 13
+**Why weakened:** post-conversation 2026-05-02, two cumulative reviews
+(`CRITIQUE_E13.md`, `REPORT_E13.md`) clarified that what we built is a
+*type-correct constraint-based reimplementation* of Adya-with-PG-row-
+state isolation inference, not a set-theoretic *advance* over graph-
+cycle algorithms. E13 asks Z3 "does some valid serial order exist?" —
+informationally identical to "is the DSG acyclic?" Twelve of the 13
+red-team rounds debugged the implementation against its own design
+intent (4 PG-fidelity gaps, 8 adversarial-input hardening) rather
+than producing new evidence for the central thesis. The "open-
+universe predicates" differentiator is an Elle bridge-translator gap,
+not an algorithmic gap.
+**Honest restatement:** see H0' below.
+
+### H0' — E13 is a type-correct Adya-with-PG-row-state isolation oracle, equivalent in information to Elle's graph-cycle approach over single-DSG histories
+**Status:** SUPPORTED.
+**Evidence:** same as H0's original evidence above. Caveat: "equivalent
+in information" applies to histories where the DSG is well-defined.
+For predicate-bearing histories, the DSG is not well-defined (see H11
+below); the family-of-DSGs frame distinguishes E13's substrate from
+Elle's, but only if we expose the family as a first-class output —
+which we currently don't.
 
 ## Method-level hypotheses
 
@@ -95,6 +116,58 @@ predicate workloads when commits are interleaved.
 ### H10 — The closed-predicate bridge translation is faithful (no Elle-side bugs introduced by our translation that bias the comparison toward E13)
 **Status:** OPEN. Standalone red-team review pending.
 
+## New hypotheses (2026-05-02 strategic pivot)
+
+Connection: per Aphyr's bugbash 2026 "Paranormal Forms" brief, predicate-
+bearing histories don't determine a single DSG — they determine a *family*
+of DSGs parameterized by invisible-version assignments. Elle handles a
+closed-world subset by enumeration; the open case is wide open. E13's
+existing SMT encoding is, accidentally, a symbolic family representation.
+The pivot is to expose the family as the system's primary output, not its
+inhabitedness.
+
+### H11 — For predicate-bearing histories, the relevant object is the family-of-DSGs implied by candidate invisible-version assignments, not a single DSG
+**Status:** OPEN — direct restatement of Aphyr's framing.
+**Test:** find a small example where two distinct invisible-version
+assignments yield DSGs with different cycle structure; show E13's
+encoding admits both and that this distinction is operationally useful.
+
+### H12 — E13 can produce a first-class GhostFamily output: forced versions, free versions, and per-isolation-level family acceptance
+**Status:** OPEN — substrate exists, output API doesn't. Implementing
+in `src/jepsen_smt/ghost.py` (sketched 2026-05-02 mid-conversation,
+parked at user request to write down hypotheses first).
+**Test:** on the Aphyr "even predicate returns empty" example, E13
+returns forced-versions + free-versions + per-level family-consistency
+that's strictly more informative than Elle's verdict.
+
+### H13 — Forced-version inferences ("things that must be true") are themselves useful evidence about a database's behavior, beyond the L-legality verdict
+**Status:** OPEN.
+**Test:** find a real-world isolation question where the forced-version
+analysis surfaces a guarantee or violation that the L-legality verdict
+alone doesn't.
+
+### H14 — An experiment guider can use the GhostFamily to propose follow-up workloads whose execution maximally narrows the family
+**Status:** OPEN.
+**Approach:** rank candidate probes (point-pin, predicate-slice, real-
+time edge) by information gain over the family. Drive top-K via the
+existing schedule-driven harness. Iterate.
+**Test:** on a history with a non-trivial GhostFamily, the guider's
+top-1 probe collapses ≥50% of free positions to forced; iteration
+converges in a small number of rounds.
+
+### H15 — Set-theoretic algebra over predicate version-sets is operationally tractable on real workloads
+**Status:** OPEN. The most direct realization of "set theory beats
+graphs" as Aphyr framed it. Operations: VSet intersection, projection,
+complement, narrowing under additional observations.
+**Test:** implement VSet operations symbolically (not via enumeration)
+and demonstrate narrowing on cases where enumeration is intractable.
+
+### H16 — Model counting (#SMT) over the SMT formula yields a practical isolation-uncertainty measure
+**Status:** OPEN — closest to PLAN.md's E9. Substrate exists; we just
+never asked Z3 the counting question.
+**Test:** ApproxMC over E13's encoding; report `(k legal, n total)` per
+isolation level on a small corpus.
+
 ## Hypotheses retired (overturned or made obsolete)
 
 ### Original Hypothesis (pre-fix): "20× speedup of SMT-guided generation over random workloads"
@@ -123,3 +196,35 @@ E13 is the only oracle" — survives. (See `RED_TEAM_E13_CORPUS.md`.)
 - Overturned hypotheses move to "retired" rather than getting
   deleted — the history of what we tried and what failed is itself
   evidence of how the project's understanding evolved
+
+## Working pattern (2026-05-02 onward)
+
+The orchestrator session (Claude + Jess) maintains this register and
+dispatches work; it does **not** write project code directly. Code work
+happens through paired subagent turns:
+
+- **Experimenter turn.** Given a single hypothesis (H11, H12, …) and
+  a scope, the experimenter designs the experiment, implements code,
+  runs it, and reports results honestly. No iteration on its own
+  output; one shot per turn. Output is a brief plus any committed
+  artifacts.
+- **Red-teamer turn.** Context-free agent given the experimenter's
+  output and asked to overturn it via mutations / counter-examples /
+  framing attacks. Returns SUPPORTS / WEAKENS / OVERTURNS / INCONCLUSIVE.
+
+The orchestrator reads both, updates this register, and decides:
+- **Expansion** — accept the experimenter's claim (with red-team
+  caveats), advance to the next hypothesis or extend scope.
+- **Ablation** — revert/restate the claim, restart the experimenter
+  turn with a tightened scope or different framing.
+
+This pattern is borrowed from the 13-round red-team loop on E13 itself,
+generalized: every claim earns its place in the register only by
+surviving an explicit attack. The orchestrator's job is to pick the
+sharpest next hypothesis to stress, not to write the code.
+
+In-flight artifacts that exist outside this pattern (e.g. the
+`src/jepsen_smt/ghost.py` sketch produced 2026-05-02 in conversation)
+should be treated as pre-experiment notes: not committed as final,
+re-done properly via an experimenter turn before being claimed as
+evidence for any hypothesis.
