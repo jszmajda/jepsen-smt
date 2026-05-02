@@ -298,10 +298,17 @@ sk = Skeleton([
     Transaction(3, [Op.r(0)]),
 ], n_keys=1)
 CASES.append(case("WRITE-DELETE-WRITE-NULL (real-time forces last)",
-                  "serializable", sk,
+                  "strict-serializable", sk,
                   point_reads={(3, 0): None},
                   start_ns={0: 0, 1: 2, 2: 4, 3: 6},
                   commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+# Case 24 was previously expected="serializable", which reflected the
+# pre-PG-row-state-cross-tx-no-op encoder. Brute-force enumeration of
+# 4! = 24 commit orders agrees with strict-SER (per
+# RED_TEAM_H16_COUNTING_R3.md "Bug A"): under PG row-state semantics,
+# T2's WRITE on the absent row (after T1's DELETE) is a no-op in any
+# real-time-respecting order, so r(0)=NULL is consistent and there
+# exists exactly one strict-ser-respecting permutation.
 
 # 25. predicate-read missing-row with real-time evidence: T0 writes
 #     (0,100); T1 pred-reads eq,v,100 returns []. Real-time T0<T1.
@@ -680,6 +687,97 @@ CASES.append(case("H17 R4 regression: cross-tx INS+DEL no observable read of ins
                   point_reads={(0, 0): 0, (2, 0): None, (3, 0): None, (3, 2): None},
                   start_ns={0: 0, 1: 2, 2: 4, 3: 6},
                   commit_ns={0: 1, 1: 3, 2: 5, 3: 7}))
+
+# 54. H18 smallest witness: T0:INSERT(0,1); T1:WRITE(0,2); T2:r(0)=2.
+#     Pre-fix: `_tx_effective_state` returns None for T1 (pure WRITE on
+#     insertable key, in-isolation row absent so WRITE no-ops), so
+#     `_writers_of_key` drops T1; all four checkers reject as
+#     "no committed writer of value 2". Post-fix: T1 is yielded as a
+#     pure-WRITE-on-insertable writer with the H18 precondition
+#     `pos[T0]<pos[T1]`; brute-force says strict-SER=1 (only
+#     T0<T1<T2). Per RED_TEAM_H16_COUNTING_R3 "bug B" / HYPOTHESES.md
+#     H18.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2)]),
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18 INSERT then pure-WRITE then read=value",
+                  "strict-serializable", sk,
+                  point_reads={(2, 0): 2},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
+
+# 55. H18 sibling: insertable key, pure-WRITE matching value, with
+#     real-time scrambled so commit order != tx-id order. Forces the
+#     encoder to actually use commit_ns rather than the tx-index
+#     fallback. Inserter T0 still commits before WRITE-er T1, so
+#     strict-SER admits.
+sk = Skeleton([
+    Transaction(0, [Op.insert(5, 7)]),
+    Transaction(1, [Op.w(5, 99)]),
+    Transaction(2, [Op.r(5)]),
+], n_keys=6)
+CASES.append(case("H18 widened (insertable key, pure-WRITE, value 99)",
+                  "strict-serializable", sk,
+                  point_reads={(2, 0): 99},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
+
+# 56. RC propagation regression (per RED_TEAM_H18_FIX.md finding 2):
+#     T0:INSERT(0,1) ABORTED; T1:WRITE(0,2); T2:r(0)=2. Pre-R5: post-H18
+#     widening of `_writers_of_key_value` yielded T1 as a pure-WRITE
+#     writer regardless of inserter status, so `check_rc` accepted
+#     (no inserter check at line 591) — UNDER-STRICT BUG. SI/SER/strict
+#     correctly reject via `_source_constraint_*` which gates on
+#     `_insert_effective_set`. R5 fix: propagate the H18 precondition
+#     to RC by gating pure-WRITE-only matching writers on inserter
+#     existence.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1), Op.abort()]),
+    Transaction(1, [Op.w(0, 2)]),
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18-R5 aborted inserter + pure-WRITE + read=value",
+                  "(none)", sk,
+                  point_reads={(2, 0): 2},
+                  aborted={0: True, 1: False, 2: False},
+                  start_ns={0: 0, 1: 2, 2: 4},
+                  commit_ns={0: 1, 1: 3, 2: 5}))
+
+# 57. Symmetric reader-side RYOW gap (per RED_TEAM_H18_FIX.md finding
+#     3): T0:INSERT(0,1); T1:[w(0,2), r(0)=1]. T1 has its own
+#     pure-WRITE on insertable, then reads 1 (T0's value). Under T0<T1
+#     reader's WRITE is effective and RYOW requires r(0)=2; under
+#     T1<T0 reader's WRITE no-ops and r(0)=NULL. r(0)=1 is unrealizable
+#     in any commit order. Pre-R5 encoder accepted strict-SER because
+#     `_own_preceding_write` returns None in-isolation and H18-widened
+#     `_writers_of_key_value` admitted T0 as a spurious source. R5 fix:
+#     `_own_preceding_write_conditional` detects pure-WRITE-on-
+#     insertable readers and rejects when read != own write value.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18-R5 reader-side pure-WRITE-on-insertable RYOW",
+                  "(none)", sk,
+                  point_reads={(1, 1): 1},
+                  start_ns={0: 0, 1: 2},
+                  commit_ns={0: 1, 1: 3}))
+
+# 58. Sanity check (R5): same shape as 57 but reader's read matches own
+#     pure-WRITE. T0:INSERT(0,1); T1:[w(0,2), r(0)=2]. Under T0<T1 the
+#     WRITE is effective and RYOW gives r(0)=2 — strict-serializable.
+#     Confirms the R5 fix doesn't over-restrict the legitimate case.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 1)]),
+    Transaction(1, [Op.w(0, 2), Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H18-R5 reader-side pure-WRITE RYOW satisfied (sanity)",
+                  "strict-serializable", sk,
+                  point_reads={(1, 1): 2},
+                  start_ns={0: 0, 1: 2},
+                  commit_ns={0: 1, 1: 3}))
 
 
 def normalize(s):

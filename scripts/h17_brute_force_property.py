@@ -67,12 +67,15 @@ VALUES = [10, 20, 50, 99, 100]
 
 
 def _random_insertdelete_skeleton(rng: random.Random):
-    """Generate a small skeleton with INSERT/DELETE/READ ops only on a
+    """Generate a small skeleton with INSERT/DELETE/READ/WRITE ops on a
     small key space, no predicate-reads. Bias toward histories that
     stress the H17 fix: shared keys across txs, INSERT/DELETE/INSERT
-    chains, intra-tx INSERT-then-DELETE.
+    chains, intra-tx INSERT-then-DELETE. R4 (H18 fix): include pure-
+    WRITE ops to also stress the H18 cross-tx pure-WRITE-on-insertable
+    fix and bump N_LIMIT to 5 to expose 5-tx shapes (per
+    RED_TEAM_H16_COUNTING_R3.md recommendation).
     """
-    n_txs = rng.randint(2, 4)
+    n_txs = rng.randint(2, 5)
     n_keys = rng.randint(1, 2)
     txs = []
     # Keys to pull from — all in [0, n_keys+1] to encourage cross-tx sharing.
@@ -83,6 +86,7 @@ def _random_insertdelete_skeleton(rng: random.Random):
         for _ in range(n_ops):
             kind = rng.choice([
                 "insert", "insert", "delete", "r", "r", "intra_id",
+                "write", "write",
             ])
             k = rng.choice(key_pool)
             if kind == "insert":
@@ -91,6 +95,9 @@ def _random_insertdelete_skeleton(rng: random.Random):
                 ops.append(Op.delete(k))
             elif kind == "r":
                 ops.append(Op.r(k))
+            elif kind == "write":
+                # pure WRITE: stress H18 cross-tx pure-WRITE-on-insertable
+                ops.append(Op.w(k, rng.choice(VALUES)))
             elif kind == "intra_id":
                 # intra-tx INSERT-then-DELETE: stress Probe 4b shape
                 ops.append(Op.insert(k, rng.choice(VALUES)))
