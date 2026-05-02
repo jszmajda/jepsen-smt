@@ -157,16 +157,43 @@ high-level H10 SUPPORTED but three R2 framing claims do not survive:
 - F5 framing is honest (with minor stale docstring on probe 156-160).
 - Original 12/12 + 4/4 hold byte-identical.
 
-**R3 disposition (Team D):** add a docstring-lint regression guard for
-F1; add harness-side validation that every `pr` op has a corresponding
-`predicate_reads` entry (or document explicitly that no validation is
-expected); restate F4's framing in HYPOTHESES from "long degenerate" to
-"same-(k,v) collision."
-  records the chosen disposition (harness/skeleton is the correct
-  validation layer). `probe4.clj` adds `f5a` (same-tx) and `f5b`
-  (cross-tx) probes; both match hand-coded baselines.
-**R2 audit re-run:** 12/12 boundary cases still match; 4/4 R2 probes
-match. JAR rebuilt post-docstring change.
+**R3 disposition (Team D, 2026-04-27):**
+- **F1 — REGRESSION-GUARDED.**
+  `scripts/h10_bridge_audit/lint_translate_predicate.py` cross-checks
+  `translate-predicate`'s 'Supported translations:' docstring block
+  against its `cond` arms. Reports DOCSTRING_LIE on doc-only mentions
+  (catches R2's M1 mutation: re-adding `[:mod m t]` to the docstring)
+  and DOC_GAP on code-only arms (catches the dual class).
+  Demonstrated: re-adding `['mod', m, t] -> [:mod m t]` to the
+  docstring without an arm fires the lint. Lint is byte-clean against
+  the unmutated source.
+- **F3 — VALIDATED AT HARNESS LAYER.** R2's vacuous "harness's job"
+  framing is now non-vacuous:
+  `src/jepsen_smt/elle_bridge.py::observation_to_history_json` raises
+  `PredicateReadShapeError` when an Observation has any `pr` op
+  without a matching `(tid, op_idx)` entry in `predicate_reads`.
+  Default is validate=True; an opt-out (`validate=False`) preserves
+  pre-R3 silent-default behavior for probes that explicitly exercise
+  it. `scripts/h10_bridge_audit/test_predicate_reads_validation.py`
+  locks down both paths (6 assertions, all pass).
+- **F4 — RESTATED HONESTLY.** Replaced "fires only on long degenerate
+  histories" with "fires on any history that commits two writes/inserts
+  with the same `(key, value)` pair, regardless of length; N=2 is
+  sufficient." Project's current generators avoid the trigger by
+  convention (distinct values per tid), not by structure. New probe
+  `probe-f4-short-same-kv-collision` in `probe4.clj` empirically
+  demonstrates the N=2 trigger and pins cp's exception class
+  (`:elle.closed-predicate/multiple-writes-of-same-value`) so a future
+  cp upgrade silently changing the throw shape is detectable.
+- **F5b stale docstring — CORRECTED.** probe4.clj line 156-160 said
+  "should be a constraint violation" but cp doesn't flag it; comment
+  now describes what the probe actually verifies (faithful passthrough,
+  no anomaly).
+
+**R3 audit re-run:** 12/12 boundary cases still match; 5/5 R3 probes
+match (4 R2 carry-overs + new F4 trigger demo). JAR rebuilt post
+docstring change (md5 differs from R2 baseline since classify.clj has
+an updated namespace docstring; verdicts unchanged).
 
 ## New hypotheses (2026-05-02 strategic pivot)
 

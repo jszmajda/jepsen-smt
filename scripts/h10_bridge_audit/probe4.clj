@@ -1,5 +1,6 @@
 (ns probe4
-  "H10 audit — Round 2 robustness probes (F3, F5).
+  "H10 audit — Round 2 robustness probes (F3, F5) plus Round 3
+   F4-trigger demo.
 
    The Round 1 red-team review (RED_TEAM_H10_BRIDGE.md) flagged two
    silent-acceptance behaviors that the original 12+12 probe set didn't
@@ -17,10 +18,21 @@
 
    Bridge's chosen disposition (see classify.clj cp-mops-for-tx
    docstring for the full rationale):
-   - F3: bridge defaults to `[]` intentionally; harness-level validation
-     is appropriate but not the bridge's job.
+   - F3: bridge keeps the silent-default-to-[] semantics; the
+     harness-side `observation_to_history_json` (R3) raises
+     `PredicateReadShapeError` on missing `(tid, op_idx)` entries by
+     default. The bridge layer is still a faithful translator of
+     whatever JSON it gets — see f3a/f3b. R3 also adds a Python-side
+     probe for the strict default + opt-out paths
+     (`scripts/h10_bridge_audit/test_predicate_reads_validation.py`).
    - F5: bridge is a faithful translator; harness/skeleton layer is the
-     right place to reject double-INSERT, not the bridge."
+     right place to reject double-INSERT, not the bridge.
+
+   Round 3 (R3) adds:
+   - F4 trigger demo: `f4-short-same-kv-collision` shows cp's
+     `:multiple-writes-of-same-value` exception fires on N=2 same-(k,v)
+     histories. R2 framing 'long degenerate' was factually wrong; this
+     probe pins the trigger empirically."
   (:require [clojure.data.json :as json]
             [elle-bridge.classify :as bridge]
             [elle.core :as elle-core]
@@ -154,9 +166,16 @@
 ;; =====================================================================
 ;; Probe F5b: double-INSERT same key, different tx — for contrast.
 ;;
-;; This case *should* surface as an anomaly via cp's WW-conflict
-;; detection (two inserters of the same key with no DELETE between
-;; them). Verify the bridge correctly translates and cp catches it.
+;; cp does NOT flag this as an anomaly (no WW-conflict surfaces);
+;; both bridge and hand-coded baseline return :strict-serializable
+;; with empty anomaly sets. (R2 red-team note: an earlier draft of
+;; this docstring claimed this 'should' be a constraint violation;
+;; that was hypothesized cp behavior, not actual. R3 corrected the
+;; comment to match what the probe verifies.)
+;; The probe still has value: it locks down the bridge's faithful
+;; passthrough of cross-tx double-INSERT to cp, so a future
+;; bridge-side rejection or translation tweak would diverge from the
+;; hand-coded baseline.
 ;; =====================================================================
 (defn probe-f5b-double-insert-cross-tx []
   (let [history {"transactions"
@@ -175,18 +194,72 @@
                     {:type :ok     :process 1 :f :txn :value [[:insert :k0 2]] :time 3}])
         hand-result (cp-classify hand-hist)]
     {:probe "f5b-double-insert-cross-tx"
-     :description "two INSERT ops same key, different tx, no DELETE — should also be a constraint violation"
+     :description "two INSERT ops same key, different tx, no DELETE — cp silently accepts (no anomaly); bridge is faithful to that passthrough"
      :bridge-strongest (some-> (:strongest bridge-result) str)
      :hand-strongest   (some-> (:strongest hand-result) str)
      :bridge-anomalies (mapv str (:all-anomalies bridge-result))
      :hand-anomalies   (mapv str (:anomalies hand-result))
      :match? (= (:strongest bridge-result) (:strongest hand-result))}))
 
+;; =====================================================================
+;; Probe F4: short same-(k, v) collision empirically triggers cp's
+;; `:multiple-writes-of-same-value` exception.
+;;
+;; R2 red-team finding: HYPOTHESES.md and classify.clj's narrative had
+;; framed F4 as firing 'only on long degenerate histories the project
+;; doesn't currently emit'. R2 demonstrated this was factually wrong
+;; via a hand-coded N=2 history. R3 ports that proof into the audit so
+;; the trigger condition is locked down: any (key, value) pair
+;; committed by two write/insert ops fires the exception, regardless
+;; of length. The project's current generators avoid the trigger by
+;; convention (distinct values per tid), not by structure.
+;;
+;; This probe doesn't compare bridge vs hand — it's a pure
+;; demonstration that the trigger fires on N=2. We try cp/check on a
+;; minimal collision history and record whether the expected
+;; ExceptionInfo class fires. `:fired? true` means the framing in the
+;; classify.clj namespace docstring is empirically validated; if a
+;; future cp upgrade silently changes the throw class, this probe
+;; flags the drift.
+;; =====================================================================
+(defn probe-f4-short-same-kv-collision []
+  (let [hand-hist (h/history
+                   [{:type :invoke :process -1 :f :init :value {:k0 0}}
+                    {:type :ok     :process -1 :f :init :value {:k0 0}}
+                    {:type :invoke :process 0 :f :txn :value [[:w :k0 1]] :time 0}
+                    {:type :ok     :process 0 :f :txn :value [[:w :k0 1]] :time 1}
+                    {:type :invoke :process 1 :f :txn :value [[:w :k0 1]] :time 2}
+                    {:type :ok     :process 1 :f :txn :value [[:w :k0 1]] :time 3}])
+        outcome (try
+                  (cp/check {:consistency-models [:strict-serializable]
+                             :additional-graphs [elle-core/realtime-graph]}
+                            hand-hist)
+                  {:fired? false :ex-type nil :ex-class nil}
+                  (catch clojure.lang.ExceptionInfo e
+                    {:fired? true
+                     :ex-type (str (:type (ex-data e)))
+                     :ex-class (.getName (class e))})
+                  (catch Throwable e
+                    {:fired? true
+                     :ex-type (str (class e))
+                     :ex-class (.getName (class e))}))]
+    {:probe "f4-short-same-kv-collision"
+     :description "N=2 same-(key, value) write collision fires cp's :multiple-writes-of-same-value exception. R2 framing 'long degenerate' was wrong."
+     :history-length 2
+     :collision "(:k0, 1) committed by both T0 and T1"
+     :fired? (:fired? outcome)
+     :ex-type (:ex-type outcome)
+     :ex-class (:ex-class outcome)
+     :match? (and (:fired? outcome)
+                  (= (:ex-type outcome)
+                     ":elle.closed-predicate/multiple-writes-of-same-value"))}))
+
 (defn -main [& args]
   (let [results [(probe-f3a-missing-pr-entry-consistent)
                  (probe-f3b-multi-missing)
                  (probe-f5a-double-insert-same-key)
-                 (probe-f5b-double-insert-cross-tx)]
+                 (probe-f5b-double-insert-cross-tx)
+                 (probe-f4-short-same-kv-collision)]
         out-file (or (first args)
                      "scripts/h10_bridge_audit/probes4_results.json")]
     (spit out-file (json/write-str results))

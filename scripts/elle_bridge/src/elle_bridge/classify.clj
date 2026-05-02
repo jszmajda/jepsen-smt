@@ -10,7 +10,22 @@
    bridge's translate-predicate has no `mod` arm, so any 'mod' input is
    currently routed to :elle-bridge/untranslatable. If a future workload
    needs `mod` support, add the corresponding arm to translate-predicate
-   below (see RED_TEAM_H10_BRIDGE.md F1, fixed 2026-04-27).
+   below (see RED_TEAM_H10_BRIDGE.md F1, fixed 2026-04-27;
+   regression-guarded by `scripts/h10_bridge_audit/lint_translate_predicate.py`
+   per R3 — the lint cross-checks the 'Supported translations:' block
+   against the cond arms and fires on either-side drift).
+
+   Bridge-cp limitation (F4, R3 honest restatement): cp throws
+   `:elle.closed-predicate/multiple-writes-of-same-value` whenever a
+   given (key, value) pair is committed by two writes/inserts in the
+   history. The trigger is the same-(k,v) collision in cp's processing,
+   NOT history length. N=2 with `T0:[:w :k0 1]; T1:[:w :k0 1]` is
+   sufficient. The R2 framing 'long degenerate histories' was
+   factually wrong. The project's current generators (campaign.py,
+   e13_boundary_map.py) avoid the trigger by emitting distinct values
+   (`100 + tid * 100`), but this is a convention, not a structural
+   property. Probe `f4-short-same-kv-collision` in probe4.clj
+   demonstrates the N=2 trigger empirically.
 
    Input JSON schema (per transaction):
      {tid, aborted, start_ns, commit_ns,

@@ -8,6 +8,27 @@ toward E13.
 probes all matched the bridge's output. The 2026-04-26 realtime-passing
 fix appears intact. No translation bugs found.
 
+**Round 3 update (2026-04-27).** R2's red-team review
+(`RED_TEAM_H10_BRIDGE_R2.md`) found that the R2 cleanup left F1, F3,
+F4 framing claims hollow. R3 disposition:
+- **F1 regression guard** — `scripts/h10_bridge_audit/lint_translate_predicate.py`
+  cross-checks `translate-predicate`'s docstring against its `cond`
+  arms. Catches R2's M1 (re-add `[:mod m t]` to docstring) directly.
+- **F3 harness-side validation** — `observation_to_history_json` in
+  `src/jepsen_smt/elle_bridge.py` raises `PredicateReadShapeError`
+  when a `pr` op has no matching `predicate_reads` entry (default
+  validate=True; opt-out for probes that need silent default).
+  `scripts/h10_bridge_audit/test_predicate_reads_validation.py`
+  exercises 6 paths.
+- **F4 honest restatement** — namespace docstring in classify.clj now
+  says "trigger is same-(key, value) collision in cp's processing,
+  NOT history length; N=2 is sufficient." New probe
+  `probe-f4-short-same-kv-collision` in probe4.clj empirically
+  demonstrates the N=2 trigger.
+- **F5b stale comment fix** — probe4.clj line 156-160 corrected.
+
+R3 audit re-run: 12/12 boundary cases match; 5/5 probes match.
+
 **Round 2 update (2026-04-27).** R1's red-team review (`RED_TEAM_H10_BRIDGE.md`)
 flagged four robustness/doc issues (F1, F3, F4, F5). R2 disposition:
 - **F1 (doc drift, `[:mod m t]`):** docstring fixed in `classify.clj` —
@@ -155,8 +176,14 @@ H10 explicitly excludes.
 - `scripts/h10_bridge_audit/probes.clj`, `probe2.clj`, `probe3.clj` —
   12 adversarial probes targeting specific translation paths.
 - `scripts/h10_bridge_audit/probe4.clj` — Round 2 robustness probes
-  for F3 (missing-pr-entry default) and F5 (double-INSERT same key).
-  4 probes; 4/4 match hand-coded baselines.
+  for F3 (missing-pr-entry default) and F5 (double-INSERT same key),
+  plus Round 3 F4 trigger demo. 5 probes; 5/5 match.
+- `scripts/h10_bridge_audit/lint_translate_predicate.py` — R3 F1
+  regression guard. Lints `translate-predicate`'s docstring against
+  its `cond` arms.
+- `scripts/h10_bridge_audit/test_predicate_reads_validation.py` — R3
+  F3 regression probe. Locks down `observation_to_history_json`'s
+  strict validation (default) and opt-out paths.
 - `scripts/h10_bridge_audit/compare.py` — diff bridge vs hand
   verdicts, including anomaly types.
 - `scripts/h10_bridge_audit/{bridge,handcrafted,probes,probes2,probes3}_*.json` —
