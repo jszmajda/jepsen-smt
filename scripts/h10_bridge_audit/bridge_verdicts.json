@@ -1,0 +1,339 @@
+[
+  {
+    "name": "membership-phantom (eq)",
+    "slug": "membership-phantom_eq",
+    "expected": "read-committed",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "read-committed",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": false,
+        "snapshot-isolation": false,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G-single",
+        "strong-PL-2-cycle-exists"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "value-phantom (all)",
+    "slug": "value-phantom_all",
+    "expected": "read-committed",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "serializable",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G1c-realtime"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "phantom (neq)",
+    "slug": "phantom_neq",
+    "expected": "read-committed",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": false,
+      "strongest": null,
+      "per_model": {},
+      "anomalies": [],
+      "unsupported_reason": "history contains a predicate not in closed-predicate's language"
+    }
+  },
+  {
+    "name": "RYOW predicate",
+    "slug": "RYOW_predicate",
+    "expected": "strict-serializable",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [
+        "empty-transaction-graph"
+      ]
+    },
+    "bridge_cp": {
+      "supported": false,
+      "strongest": null,
+      "per_model": {},
+      "anomalies": [],
+      "unsupported_reason": "history contains a predicate not in closed-predicate's language"
+    }
+  },
+  {
+    "name": "aborted predicate reader",
+    "slug": "aborted_predicate_reader",
+    "expected": "strict-serializable",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [
+        "empty-transaction-graph"
+      ]
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "insert-phantom",
+    "slug": "insert-phantom",
+    "expected": "read-committed",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "read-committed",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": false,
+        "snapshot-isolation": false,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G-single",
+        "strong-PL-2-cycle-exists"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "delete-phantom",
+    "slug": "delete-phantom",
+    "expected": "read-committed",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "read-committed",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": false,
+        "snapshot-isolation": false,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G-single",
+        "strong-PL-2-cycle-exists"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "concurrent-INSERT both saw empty",
+    "slug": "concurrent-INSERT_both_saw_empty",
+    "expected": "read-committed",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [
+        "empty-transaction-graph"
+      ]
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "read-committed",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": false,
+        "snapshot-isolation": false,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G-single"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "delete-removes-from-pred-result",
+    "slug": "delete-removes-from-pred-result",
+    "expected": "strict-serializable",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "INSERT-DELETE-INSERT-NULL (real-time forces last)",
+    "slug": "INSERT-DELETE-INSERT-NULL_real-time_forces_last",
+    "expected": "serializable",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "serializable",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G-single-item-realtime"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "pred-read missing-row (real-time T0<T1)",
+    "slug": "pred-read_missing-row_real-time_T0<T1",
+    "expected": "serializable",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "serializable",
+      "per_model": {
+        "strict-serializable": false,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [
+        "G-single-realtime"
+      ],
+      "unsupported_reason": null
+    }
+  },
+  {
+    "name": "S2-shape DELETE pred=all sequential",
+    "slug": "S2-shape_DELETE_pred=all_sequential",
+    "expected": "strict-serializable",
+    "bridge_rw": {
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": []
+    },
+    "bridge_cp": {
+      "supported": true,
+      "strongest": "strict-serializable",
+      "per_model": {
+        "strict-serializable": true,
+        "serializable": true,
+        "snapshot-isolation": true,
+        "read-committed": true
+      },
+      "anomalies": [],
+      "unsupported_reason": null
+    }
+  }
+]
