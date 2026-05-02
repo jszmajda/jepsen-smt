@@ -209,18 +209,20 @@ CASES.append(case("insert-then-point-read-cross-tx", "strict-serializable", sk,
 
 # 18. delete-then-insert chain, cross-tx: T0 deletes key 0; T1 inserts
 #     (0, 99); T2 reads key 0 = 99. Tests writer-enum across DELETE+INSERT.
-#     Per H17 fix (RED_TEAM_H11_FAMILY): inserter must precede deleter
-#     for the same key cross-tx, so the SER order must be T1 < T2 < T0
-#     (T0's DELETE is a no-op against T1's already-deleted row in this
-#     reordering). Real-time T0 < T1 < T2 conflicts with the constraint,
-#     so strict-SER drops out; SER still passes via the reorder. cp
-#     gives the same SER verdict by the same reasoning.
+#     Per H17 fix R3 narrowing (RED_TEAM_H17_FIX_R2): the H17 constraint
+#     pairs an inserter with a deleter only when real-time / tx-index
+#     orders the inserter BEFORE the deleter, matching cp's positional
+#     row-instance model. Here the deleter T0 commits before the inserter
+#     T1, so T0's DELETE is a no-op against an unborn row — no constraint.
+#     Real-time T0 < T1 < T2 is consistent with strict-SER. cp agrees
+#     (verified on cp 0.1.7: strict-SER, no anomalies). The R1 fix
+#     wrongly downgraded this to SER; R3 reverts.
 sk = Skeleton([
     Transaction(0, [Op.delete(0)]),
     Transaction(1, [Op.insert(0, 99)]),
     Transaction(2, [Op.r(0)]),
 ], n_keys=1)
-CASES.append(case("delete-then-insert-cross-tx", "serializable", sk,
+CASES.append(case("delete-then-insert-cross-tx", "strict-serializable", sk,
                   point_reads={(2, 0): 99}))
 
 # 19. DELETE removes a key from a predicate result-set, cross-tx: T0
@@ -587,6 +589,57 @@ CASES.append(case("H17 wrinkle (DELETE-before-INSERT cross-tx forbidden)",
                   "read-committed", sk,
                   pred_reads={(0, 0): []},
                   point_reads={(1, 1): 1, (2, 1): 0, (3, 0): 50}))
+
+# 49. H17 R2 Probe 4b/7/9: intra-tx INSERT+DELETE shadowed by cross-tx
+#     INSERT. T0:[INSERT(0,50), DELETE(0)] (intra-tx no-op cross-tx);
+#     T1:[INSERT(0,60)]; T2:[r(0)=60]. Real-time T0 < T1 < T2.
+#     R1 fix wrongly forced pos[T1] < pos[T0] (treating T0 as a
+#     cross-tx deleter), making strict-SER fail. R3 narrowing recognizes
+#     T0's INSERT-then-DELETE as intra-tx-shadowed (not a genuine
+#     cross-tx deleter), emits no pair, and accepts strict-SER —
+#     matching cp 0.1.7 and PG 17.6 SERIALIZABLE.
+sk = Skeleton([
+    Transaction(0, [Op.insert(0, 50), Op.delete(0)]),
+    Transaction(1, [Op.insert(0, 60)]),
+    Transaction(2, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("H17 R2 Probe 4b (intra-tx INS+DEL shadowed by cross-tx INS)",
+                  "strict-serializable", sk,
+                  point_reads={(2, 0): 60}))
+
+# 50. H17 R2 Probe 11: INSERT-DELETE-INSERT lifecycle. T0:INSERT(5,100);
+#     T1:DELETE(5); T2:INSERT(5,200); T3:r(5)=200. Real-time
+#     T0 < T1 < T2 < T3. R1 fix wrongly paired T2 (inserter, real-time
+#     after T1) with T1 (deleter), forcing pos[T2] < pos[T1] — cycle.
+#     R3 narrowing only pairs T0 (inserter, real-time before T1) with
+#     T1, leaving T2 as a fresh row instance. Strict-SER accepts —
+#     matching cp 0.1.7 and PG 17.6 SERIALIZABLE.
+sk = Skeleton([
+    Transaction(0, [Op.insert(5, 100)]),
+    Transaction(1, [Op.delete(5)]),
+    Transaction(2, [Op.insert(5, 200)]),
+    Transaction(3, [Op.r(5)]),
+], n_keys=6)
+CASES.append(case("H17 R2 Probe 11 (INSERT-DELETE-INSERT lifecycle)",
+                  "strict-serializable", sk,
+                  point_reads={(3, 0): 200}))
+
+# 51. Adversarial sibling of probe 4b: T0 has [DELETE(k), INSERT(k,v)]
+#     (DELETE first, INSERT after — effective state INSERT, NOT
+#     intra-tx-shadowed for the deleter side because the DELETE here
+#     IS a cross-tx no-op against initially-absent k). The point: T0
+#     is a "real cross-tx inserter" (its INSERT survived). With T1
+#     also INSERTing the same key after, this is a (T0, T1) WW conflict
+#     at SI; SER still admits, strict-SER admits via real-time-respecting
+#     reorder.
+sk = Skeleton([
+    Transaction(0, [Op.delete(0), Op.insert(0, 70)]),
+    Transaction(1, [Op.r(0)]),
+], n_keys=1)
+CASES.append(case("DELETE-then-INSERT intra-tx (effective INSERT)",
+                  "strict-serializable", sk,
+                  point_reads={(1, 0): 70},
+                  start_ns={0: 0, 1: 2}, commit_ns={0: 1, 1: 3}))
 
 
 def normalize(s):
