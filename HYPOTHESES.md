@@ -137,6 +137,31 @@ realtime sub-claim depends on the probe, not on the main 12 cases.
   fires on histories the project doesn't emit).
 - F5 — **DOCUMENTED + PROBED.** Bridge passes double-INSERT same-key
   through faithfully; cp silently accepts. `cp-mops-for-tx` docstring
+  documents the passthrough.
+
+**R2 red-team verdict (`RED_TEAM_H10_BRIDGE_R2.md`):** SUPPORTS the
+high-level H10 SUPPORTED but three R2 framing claims do not survive:
+- **F1 fix is a snapshot, not a regression guard.** Re-adding `[:mod m t]`
+  to the docstring is undetectable by the audit (no doc-lint). Adding a
+  silently-mistranslating `mod` arm to `translate-predicate` is
+  undetectable too.
+- **F3's "harness layer's job" framing is vacuous.** No harness-side
+  validation of `predicate_reads` actually exists. R2 built a probe
+  showing typoed (`"1_0"` instead of `"1/0"`) and empty values yield
+  different verdicts (`:strict-serializable` vs `:serializable` with
+  `[:G-single-realtime]`). The silent-default is "indistinguishable from
+  explicit `[]`" only when the correct answer IS empty.
+- **F4 framing is factually wrong.** Fires on N=2 not "long degenerate."
+  Trigger is same-(k,v) collision, not history length. The project
+  avoids it by convention (`100 + tid * 100`), not structure.
+- F5 framing is honest (with minor stale docstring on probe 156-160).
+- Original 12/12 + 4/4 hold byte-identical.
+
+**R3 disposition (Team D):** add a docstring-lint regression guard for
+F1; add harness-side validation that every `pr` op has a corresponding
+`predicate_reads` entry (or document explicitly that no validation is
+expected); restate F4's framing in HYPOTHESES from "long degenerate" to
+"same-(k,v) collision."
   records the chosen disposition (harness/skeleton is the correct
   validation layer). `probe4.clj` adds `f5a` (same-tx) and `f5b`
   (cross-tx) probes; both match hand-coded baselines.
@@ -245,8 +270,45 @@ gives strictly more expressive composition than Elle's predicate
 language, at no encoding-cost overhead. The underlying solving is
 still Z3, equivalent to E13's existing encoder.
 
+**R2 fixes (`worktree-agent-a2fadaea03aefbfb0` commit `3459d5b`):**
+- A1 (forced_value soundness): unbounded SAT probe (`s.add(v_expr !=
+  v_int); s.check()`). Returns None if alternative exists anywhere across
+  the integers; bounded form retained as optional refinement.
+- A2 (Snapshot.initial_zero): plumbed through (not removed). `narrow()`
+  and `universal_emptiness_check()` call `snapshot.initial_constraint_for`
+  per key. Flag is now observable.
+- A3 (silent degradation): `narrow(complete=True)` with `key_universe=None`
+  raises `ValueError`.
+- Cross-validation property test at `scripts/h15_vset_property.py`: 28
+  in-scope cases pass, 0 divergences.
+
+**R2 red-team verdict (`RED_TEAM_H15_VSET_R2.md`):** SUPPORTS the
+fixes. Detection-power confirmed via in-process monkey-patches; A1
+unbounded probe sound across vocabulary including 2^40 / 10^18 values;
+A2 plumbing correct; A3 raises consistently; 28/19 in-scope/out-of-scope
+split honest; no regression. Three minor findings:
+- HYPOTHESES.md mislabel of out-of-scope items (says "A4/A6/A8" but
+  A4 is `cross_snapshot_intersect`-cosmetic; the open-K ForAll concern
+  is A9). A5 (parallel-solver framing gap) is unaddressed but
+  acknowledged inline in the property test.
+- Property test has a latent duplicate-key bug: `forced = {k: v}` from
+  rows collapses duplicate-key entries. Concrete witness `pred=(all),
+  rows=[(0,5),(0,7)]` would diverge between vset and python, but no
+  current corpus case hits this.
+- Bounded-refinement guard is dead code (logically dead branch:
+  bounded UNSAT ⊆ unbounded UNSAT). Harmless.
+- A3 guard catches `key_universe=None` but not `key_universe=()` with
+  rows that introduce keys outside the universe.
+
+**R3 disposition (Team C):** correct the HYPOTHESES.md mislabel; close
+the latent duplicate-key bug in the property test (canonicalize rows
+before `dict(rows)` or use list-of-tuples); decide on the K=() guard
+(either treat as None or accept as legitimately-empty universe).
+
 ### H17 — E13's serial-order encoding admits DELETE-before-INSERT permutations cross-tx, a soundness gap relative to PG row-state semantics
-**Status:** SUPPORTED + FIXED (2026-05-02, Team A round 2).
+**Status:** OPEN — R2 fix attempt OVERTURNED by Team A R2 red-team (2026-05-02). Needs R3 narrowing.
+
+**R2 fix attempt (committed but over-strict):**
 **Evidence (`RED_TEAM_H11_FAMILY.md`):** in a 4-tx wrinkle variant of
 the H11 demo, E13 returns strict-ser PASS via a serial-order model
 where T2 (deleter of key K) precedes T1 (inserter of key K). cp
@@ -271,9 +333,42 @@ re-emitted as constraints.
 **Cost:** case 18 ("delete-then-insert-cross-tx") drops from strict-ser
 to ser. Real-time T0 < T1 conflicts with the new pos[T1] < pos[T0]
 constraint, so strict-SER must reorder; SER still admits via T1 < T2 < T0.
-This is an honest tightening — under PG's strongest interpretation
-(SSI with predicate locks), an inserter must precede any deleter of
-the same key, and case 18's strict-ser claim was over-permissive.
+The experimenter framed this as "an honest tightening — under PG's
+strongest interpretation (SSI with predicate locks)…" but R2 red-team
+overturned that framing — see below.
+
+**R2 red-team verdict: OVERTURNS (`RED_TEAM_H17_FIX_R2.md`):**
+- **False positives on real PG histories** verified against PostgreSQL
+  17.6 SERIALIZABLE:
+  - Probes 4b/7/9 (intra-tx INSERT-DELETE shadowing cross-tx INSERT):
+    `T0:INSERT(0,50)+DELETE(0); T1:INSERT(0,60); T2:r(0)=60`. PG executes
+    cleanly to strict-SER. cp says strict-SER. **E13 wrongly drops to SER**.
+  - Probe 11 (INSERT-DELETE-INSERT lifecycle): `T0:INSERT(5,100);
+    T1:DELETE(5); T2:INSERT(5,200); T3:r(5)=200`. PG runs cleanly to
+    strict-SER. cp says strict-SER. **E13 wrongly drops to SER**.
+- **Case 18's verdict change is data-fitting**, not soundness improvement.
+  cp returns strict-serializable for case 18, not SER. Real PG also runs
+  case 18 sequentially with no anomaly (strict-SER). The 48/48 pass was
+  achieved by walking case 18's expected verdict down to match the
+  over-strict E13 output.
+- **0 lattice inversions is not evidence of soundness.** Uniform
+  over-strictness preserves monotonicity, so the lattice property test
+  cannot detect this bug class.
+- **Root cause:** `_insert_delete_pairs` enumerates the full Cartesian
+  product `inserters(k) × deleters(k)` and asserts `pos[i] < pos[j]` for
+  *every* pair. This conflates (a) distinct row-instance lifecycles
+  (insert→delete→re-insert) with (b) genuine cross-tx pairs of the same
+  row instance.
+
+**Recommendation for R3 (Team A):** narrow the constraint to per-op-pair
+with row-instance tracking, matching cp's positional model. As an
+interim step, filter pairs where the candidate "deleter" tx's
+DELETE_SENTINEL effective state arose from an intra-tx INSERT-then-DELETE
+collapse — that single change eliminates Probe 4b's false positive but
+not Probe 11's. Probe 11 requires distinguishing the row instance
+inserted by T0 from the row instance inserted by T2, which the current
+encoder doesn't model. Case 18's expected verdict should be reverted to
+strict-ser to match cp and PG.
 
 ### H16 — Model counting (#SMT) over the SMT formula yields a practical isolation-uncertainty measure
 **Status:** PARTIALLY SUPPORTED, projection-choice rhetoric WEAKENED, ApproxMC bridge OVERTURNED (2026-05-02, Team B round 1).
@@ -302,6 +397,50 @@ rank-of-commit projection works and distinguishes information that
 binary L-legality flattens. Calling it an 'isolation uncertainty
 measure' is overpromising; it's an observation-ambiguity-under-
 projection count."
+
+**R2 fixes (`worktree-agent-a08011ae3b60a0fc6` commit `e2bdd52`):**
+- ApproxMC bridge removed (`-127` LOC). Verified by `grep -rn
+  "approxmc\|pyapproxmc" --include="*.py"` → 0 hits.
+- Projection-choice paragraph added to `counting.py` module docstring
+  and `H16_COUNTING_DEMO.md`.
+- Property test at `scripts/h16_counting_property.py`: brute-force
+  enumerate N! permutations for 6 cases (N≤4); reports `PASS (12
+  assertions on 6 cases)`.
+- Forensic operationally-meaningful question identified (SER=1 vs
+  SI=3 explains how much weaker than promised an SER-illegal SI-legal
+  observation actually is).
+
+**R2 red-team verdict (`RED_TEAM_H16_COUNTING_R2.md`): WEAKENS+OVERTURNS
+the cleanup's "defensibly SUPPORTED" framing.**
+- ApproxMC genuinely gone — SUPPORTS.
+- Property test catches asymmetric bugs (mutations A/B/C); blind to
+  correlated bugs across both files (mutation D — same weakening in
+  both `counting.py` and the brute-force `_respects_realtime`). Standard
+  property-test caveat.
+- **CRITICAL: PICK_NAMES is a curated 6 of ~33 boundary cases.** Running
+  the property test's brute-force on every small-N case in
+  `e13_boundary_map.CASES` produces **4 disagreements**:
+  - `aborted predicate reader`: brute=1, counting=2 (counting inflates
+    by aborted-tx pos[] freedom — internal inconsistency with `n_total=N!`
+    over committed-only).
+  - **`WRITE-DELETE-WRITE-NULL`: brute SER=12, counting=6; brute strict=1,
+    counting=0. Genuine semantic bug** — counting.py's NULL-read encoding
+    excludes non-DELETE writers from `[delete_tx, reader]` window, but
+    PG row-state says WRITE-on-absent is no-op so they should be allowed.
+  - `delete-removes-from-pred-result`: brute SER=2, counting=4.
+  - `S2-shape DELETE pred=neq,v,0 sequential`: brute SER=2, counting=4.
+- Doc paragraph's specific number `73` (IDIN event-rank) not
+  reproducible: with proper event-rank blocking, get 108 distinct
+  sequences. The 6 and 9 numbers reproduce. Qualitative point survives;
+  specific 73 is an R1 artifact the doc faithfully but unverifiably
+  repeats.
+
+**R3 disposition (Team B):** widen `PICK_NAMES` to all small-N (N≤4)
+boundary cases; fix the WRITE-DELETE-WRITE-NULL semantic bug
+(counting.py's NULL-read window should allow non-DELETE writers between
+the delete and the reader); fix the aborted-tx pos[] inflation (count
+only over committed-tx orderings); update the doc with the verifiable
+number (108) for IDIN event-rank.
 
 ## Hypotheses retired (overturned or made obsolete)
 
@@ -436,6 +575,38 @@ Per-team Round 2 disposition:
 - **Team D** — ablation: fix docstring drift on `[:mod m t]` (F1), add
   audit cases for F3/F5 robustness probes, optionally add a small
   fuzzer-driven differential against the bridge.
+
+### Round 2 outcome (2026-05-02)
+
+All four E2 + R2 cycles complete; outputs merged onto main. Net effect:
+two teams (C, D) survived their R2 attacks with minor findings; two
+teams (A, B) had their R2 fixes materially weakened or overturned.
+
+Per-team Round 3 disposition:
+- **Team A — REWORK.** H17 fix (Cartesian-product `_insert_delete_pairs`)
+  is over-strict; produces false positives on real PG histories. Narrow
+  to row-instance lifecycle tracking, matching cp's positional model.
+  Revert case 18's expected verdict to strict-ser. Interim filter for
+  intra-tx INSERT-DELETE collapses eliminates Probe 4b's false
+  positive but not Probe 11's (which requires distinguishing
+  row-instance T0 vs row-instance T2). Delete `_insert_delete_pairs`
+  helper or replace with row-instance-aware version.
+- **Team B — FIX semantic bug + widen.** Fix `counting.py`'s
+  WRITE-DELETE-WRITE-NULL NULL-read window to allow non-DELETE writers
+  in `[delete_tx, reader]` (PG-UPDATE-no-op semantics). Fix aborted-tx
+  pos[] inflation in `counting.py` (count only over committed-tx
+  orderings). Widen `PICK_NAMES` in `scripts/h16_counting_property.py`
+  to all small-N boundary cases. Update doc with reproducible IDIN
+  event-rank number (108, not 73).
+- **Team C — minor cleanup.** Correct HYPOTHESES.md A4/A9/A5 mislabels
+  in H15. Close latent duplicate-key bug in property test
+  (`forced = {k: v}` collapses dups; canonicalize). Decide on
+  `key_universe=()` guard.
+- **Team D — minor cleanup.** Add docstring-lint regression guard for
+  F1; add harness-side validation that every `pr` op has a corresponding
+  `predicate_reads` entry (or document explicitly that no validation is
+  expected); restate F4's framing from "long degenerate" to
+  "same-(k,v) collision."
   **R2 outcome (2026-04-27):** F1 docstring fixed; F3 and F5 documented
   + probed (`probe4.clj`, 4 probes, 4/4 match); F4 punted; original
   12-case audit re-run passes 12/12. Optional fuzzer skipped — F3/F5
