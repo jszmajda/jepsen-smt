@@ -1,6 +1,6 @@
 """H17 brute-force-vs-encoder property test.
 
-Per `RED_TEAM_H17_FIX_R2.md` finding (Mutation 7):
+Per `docs/red-team/RED_TEAM_H17_FIX_R2.md` finding (Mutation 7):
 
   > 0 lattice inversions is not evidence of soundness. Uniform
   > over-strictness preserves monotonicity, so the property test

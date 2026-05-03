@@ -1,6 +1,6 @@
 # Install Notes & Friction Map
 
-Status of dependencies for the 12 experiments in `PLAN.md`. Generated
+Status of dependencies for the 12 experiments in `docs/plans/PLAN.md`. Generated
 during the initial dep sweep on macOS arm64 (Tahoe 26.3), Python 3.14
 from Homebrew, in a project-local `.venv/`.
 

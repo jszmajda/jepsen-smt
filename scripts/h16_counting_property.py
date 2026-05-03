@@ -35,7 +35,7 @@ to N≤4. The 4 disagreements found by R2:
 have all been fixed in counting.py and the corpus now agrees with
 brute-force.
 
-Inspired by R1 (`RED_TEAM_H16_COUNTING.md` Mutation 1) which built
+Inspired by R1 (`docs/red-team/RED_TEAM_H16_COUNTING.md` Mutation 1) which built
 exactly this kind of brute-force enumerator and used it to confirm
 SER counts on the demo set. Bringing that into the tree as a
 runnable property test.

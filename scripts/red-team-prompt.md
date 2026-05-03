@@ -160,7 +160,7 @@ For each mutation, label it one of:
 
 Write findings to `/Users/jess/src/jepsen-experiemnt/RED_TEAM_<TAG>.md`
 where `<TAG>` is the experiment tag from the context block (e.g.
-`RED_TEAM_E1.md`). Format:
+`docs/red-team/RED_TEAM_E1.md`). Format:
 
 ```
 # Red-team review of <EXPERIMENT>

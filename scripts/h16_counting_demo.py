@@ -5,7 +5,7 @@ should highlight the difference between L-legality (binary) and
 L-counts (cardinal). Runs the counter at all four isolation levels
 and reports `(k_legal, n_total)` per level.
 
-Round 1 red-team review (`RED_TEAM_H16_COUNTING.md`) removed the
+Round 1 red-team review (`docs/red-team/RED_TEAM_H16_COUNTING.md`) removed the
 ApproxMC bridge from the headline output: it was returning `count=1`
 on UNSAT formulas (silent false-positive) and was off by orders of
 magnitude on the cases where the blocking-clause count exceeded one.

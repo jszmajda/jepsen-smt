@@ -93,7 +93,7 @@ something fits — or nothing does, in which case the history is
 diagnostically broken.
 
 This was hardened by **13 sequential rounds of context-free hostile
-review** (`RED_TEAM_E13_ROUND1.md` through `ROUND13.md`), each of which
+review** (`docs/red-team/RED_TEAM_E13_ROUND1.md` through `ROUND13.md`), each of which
 found a real bug in the encoder until R13 came back with no findings
 that survived scrutiny. **47 hand-built boundary cases** in the corpus
 (`scripts/e13_boundary_map.py`); two property tests at **10,000+
@@ -105,8 +105,8 @@ on every translatable case.
 
 The original framing was that "set theory beats graph algorithms on
 shared ground." That framing **did not survive review**. The
-context-free critique `CRITIQUE_E13.md` and the neutral assessment
-`REPORT_E13.md` both concluded: on histories that produce a single
+context-free critique `docs/reviews/CRITIQUE_E13.md` and the neutral assessment
+`docs/reviews/REPORT_E13.md` both concluded: on histories that produce a single
 graph, an SMT-SAT encoding and Elle's cycle-detection are
 *informationally identical*. E13 is no faster, no more discriminating.
 
@@ -123,14 +123,14 @@ never *"go faster than Elle."* It was: *can a constraint engine
 help close the open sets — surface structure that cycle-detection
 necessarily flattens?*
 
-A re-read of `thesis.md` and Aphyr's brief, with that lens, made the
+A re-read of `docs/plans/thesis.md` and Aphyr's brief, with that lens, made the
 shift clear. The constraint substrate the project had already built
 was — accidentally — exactly a symbolic representation of the
 family-of-stories the brief named. The work was not to invent something
 new. The work was to **expose**, as a first-class API, the structure
 that was already implicit inside the SMT encoding.
 
-`PLAN_E13_GUIDER.md` is the executable plan that came out of the pivot.
+`docs/plans/PLAN_E13_GUIDER.md` is the executable plan that came out of the pivot.
 Three phases, on a deadline, with adversarial review built in.
 
 ### Chapter 3 — Build the family API and the loop
@@ -158,11 +158,11 @@ demanded:
 - **H17/H18 soundness fixes.** Two further encoder gaps surfaced under
   Phase-1 red-team review (cross-transaction INSERT/DELETE ordering,
   pure-WRITE on insertable predicates). Both fixed before the demo was
-  declared done. See `RED_TEAM_H17_FIX.md`, `RED_TEAM_H18_FIX.md`.
+  declared done. See `docs/red-team/RED_TEAM_H17_FIX.md`, `docs/red-team/RED_TEAM_H18_FIX.md`.
 - **SQLite port.** Same substrate, same demo logic, swapped backend.
   Byte-identical narrowing numbers on SQLite WAL.
-  See `CROSS_DB_PORT.md` and `scripts/h14_sqlite_demo.py`.
-- **A hostile critique of the demo itself.** `CRITIQUE_H14_DEMO.md`
+  See `docs/reviews/CROSS_DB_PORT.md` and `scripts/h14_sqlite_demo.py`.
+- **A hostile critique of the demo itself.** `docs/reviews/CRITIQUE_H14_DEMO.md`
   is a context-free reviewer reading the demo as adversarially as
   possible. It lands a real point. The honest framing in this README
   reflects that critique; we did not bury it.
@@ -189,7 +189,7 @@ isolation, so this is a *soft* generalization rather than cross-paradigm
 proof — but the substrate is unchanged between them.
 
 **The strongest critique of the demo, taken seriously.**
-`CRITIQUE_H14_DEMO.md` (worth reading before you cite the headline
+`docs/reviews/CRITIQUE_H14_DEMO.md` (worth reading before you cite the headline
 anywhere) makes the point that the merge mechanism in the loop is
 *technically* a candidate-elimination check parameterized by PG's
 observed value, not a Bayesian posterior update over a probability
@@ -209,13 +209,13 @@ framework. The README, like `FINDINGS.md`, says so plainly.
 | **`FINDINGS.md`** | The central technical narrative. Start here if you want depth. |
 | **`HYPOTHESES.md`** | Every claim H0–H18, with current defensibility status. |
 | **`STATUS.md`** | A layman-readable journal of how the project evolved. Newest entries on top. |
-| **`PLAN_E13_GUIDER.md`** | The three-phase plan that drove Chapter 3. |
-| **`REPORT_E13.md`** | Neutral clinical assessment of the Chapter-1 oracle. |
-| **`CRITIQUE_E13.md`** | Adversarial review that demoted the original "faster than Elle" framing. |
-| **`CRITIQUE_H14_DEMO.md`** | Adversarial review of the Chapter-3 demo. Read this to understand what the loop does *not* do. |
-| **`CROSS_DB_PORT.md`** | The SQLite WAL generalization datapoint. |
-| **`thesis.md`** | The original POC brief. |
-| **`PLAN.md`** | The 12-experiment portfolio that framed E1–E13. |
+| **`docs/plans/PLAN_E13_GUIDER.md`** | The three-phase plan that drove Chapter 3. |
+| **`docs/reviews/REPORT_E13.md`** | Neutral clinical assessment of the Chapter-1 oracle. |
+| **`docs/reviews/CRITIQUE_E13.md`** | Adversarial review that demoted the original "faster than Elle" framing. |
+| **`docs/reviews/CRITIQUE_H14_DEMO.md`** | Adversarial review of the Chapter-3 demo. Read this to understand what the loop does *not* do. |
+| **`docs/reviews/CROSS_DB_PORT.md`** | The SQLite WAL generalization datapoint. |
+| **`docs/plans/thesis.md`** | The original POC brief. |
+| **`docs/plans/PLAN.md`** | The 12-experiment portfolio that framed E1–E13. |
 
 The headline code:
 
@@ -231,7 +231,7 @@ The headline code:
 
 And the quality discipline:
 
-**49 `RED_TEAM_*.md` files** in the project root. Each one is a
+**49 `RED_TEAM_*.md` files** in `docs/red-team/`. Each one is a
 context-free hostile review of a specific claim or artifact, run by an
 adversarial agent that did not see the work being defended. Every round
 materially changed the picture — sometimes finding a real bug,
@@ -279,7 +279,7 @@ So no one is misled by what they read above:
   talk is not what the code runs.
 - **No Bayesian posterior update.** The merge primitive is a
   candidate-elimination check parameterized by PG's observed value
-  (see `CRITIQUE_H14_DEMO.md`). It narrows. It is not a probabilistic
+  (see `docs/reviews/CRITIQUE_H14_DEMO.md`). It narrows. It is not a probabilistic
   inference framework over hidden states.
 - **No formal soundness proof.** The encoder is sound on the corpus
   and on 10,000+ random cases per property test, with 13 rounds of
@@ -297,9 +297,15 @@ on a real database, ported it to a second database, and submitted every
 strong claim to a hostile reviewer who didn't see the original work.
 
 What's here is a foundation, not a finished framework. The honest read
-is in `FINDINGS.md` and `CRITIQUE_H14_DEMO.md` together: the loop is
+is in `FINDINGS.md` and `docs/reviews/CRITIQUE_H14_DEMO.md` together: the loop is
 real, the substrate generalizes within the SI family, and there is
 useful work left to do — most of which is named in `HYPOTHESES.md`.
 
 If you want the technical story, read `FINDINGS.md` next. If you want
 to watch the loop fire, run `scripts/h14_sqlite_demo.py`.
+
+---
+
+## License
+
+Eclipse Public License 2.0 — same family as Jepsen and Elle. See `LICENSE`.

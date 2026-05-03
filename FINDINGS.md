@@ -49,7 +49,7 @@ so this is a soft generalization rather than cross-paradigm proof.
   type-correct, sound on the boundary corpus, and on every
   translatable case agrees with Elle's `closed-predicate`. The
   "algorithmic advance" framing did not survive review
-  (`CRITIQUE_E13.md`, `REPORT_E13.md`): Z3-SAT and DSG-acyclicity are
+  (`docs/reviews/CRITIQUE_E13.md`, `docs/reviews/REPORT_E13.md`): Z3-SAT and DSG-acyclicity are
   informationally identical. E13's open-universe predicate-coverage
   advantage lives in a *bridge-translator* gap, not the algorithm.
 - **Pivot (ghost-family characterization): yes, with caveats.**
@@ -58,10 +58,10 @@ so this is a soft generalization rather than cross-paradigm proof.
   against PostgreSQL REPEATABLE READ converges in **one iteration**
   on the headline workload (family size 3 → 1, H 1.585 → 0.000) and
   in **two iterations** on a 2-free-position adversarial case. A
-  hostile critique (`CRITIQUE_H14_DEMO.md`) sharpened the reading;
+  hostile critique (`docs/reviews/CRITIQUE_H14_DEMO.md`) sharpened the reading;
   see "Critique integration."
 - **Cross-DB datapoint.** Same substrate ran unmodified on SQLite-WAL
-  with byte-identical numbers (`CROSS_DB_PORT.md`). Soft
+  with byte-identical numbers (`docs/reviews/CROSS_DB_PORT.md`). Soft
   generalization — both are SI for readers.
 - **What carried through:** 13 rounds of red-team review on E13;
   Phase-1 (Teams A–D) closed two further soundness gaps (H17
@@ -102,7 +102,7 @@ Empirical anchor (held into Chapter 3 unchanged):
 | PG-RR (SI) | 0 phantoms detected by either checker (correct) |
 | PG-RC | E13 vs cp: 2 disagreements remaining, both the documented value-phantom under `:all` |
 
-The 13 sequential red-team rounds (`RED_TEAM_E13_ROUND1.md` through
+The 13 sequential red-team rounds (`docs/red-team/RED_TEAM_E13_ROUND1.md` through
 `ROUND13.md`) each found a substantive bug in the encoder until R13
 confirmed convergence. The 12 fixed bugs split into PG-fidelity gaps
 (R2, R3, R5, R6: empty `in_set` SQL, multi-write same-key MVCC,
@@ -163,7 +163,7 @@ each principle is different:
 
 **Downstream impact.** None of the three materially shaped Chapter
 2's pivot or Chapter 3's guider build. The pivot was driven by the
-`CRITIQUE_E13.md` / `REPORT_E13.md` recognition that Z3-SAT and
+`docs/reviews/CRITIQUE_E13.md` / `docs/reviews/REPORT_E13.md` recognition that Z3-SAT and
 DSG-acyclicity are informationally equivalent — a structural finding,
 not about these divergences. For the guider: the WRITE-after-DELETE
 rule (3) is *necessary* for the retroactive-prepend merge to be sound
@@ -187,8 +187,8 @@ of the original Aphyr conversation.
 
 ### Chapter 2 — Pivot to ghost-family framing
 
-Two cumulative reviews — `CRITIQUE_E13.md` (devil's advocate against
-the central thesis) and `REPORT_E13.md` (post-mortem on what we
+Two cumulative reviews — `docs/reviews/CRITIQUE_E13.md` (devil's advocate against
+the central thesis) and `docs/reviews/REPORT_E13.md` (post-mortem on what we
 actually built) — clarified that twelve of the 13 R-rounds had been
 *debugging the implementation against its own design intent* rather
 than producing new evidence for the central "set theory beats graph
@@ -255,7 +255,7 @@ have stalled the structural replanning and risked re-anchoring to
 (2) both gaps were soundness-narrowing (false-negatives), not
 soundness-breaking on the planned demo workload — the substrate was
 sound for the planned demo even unfixed, confirmed empirically before
-the pause; (3) `PLAN_E13_GUIDER.md` allocated Phase 1 (Teams A–D in
+the pause; (3) `docs/plans/PLAN_E13_GUIDER.md` allocated Phase 1 (Teams A–D in
 parallel) as the dedicated substrate-hardening tier, so folding
 H17/H18 into that phase let them be red-teamed under the same rigor
 as every Chapter-2 hypothesis instead of patched ad-hoc.
@@ -270,14 +270,14 @@ as every Chapter-2 hypothesis instead of patched ad-hoc.
   actually observed the row instance — narrowing H17 to *strict-SER
   only via the downstream-observation gate*. Verified: 56/56
   boundary, 0 lattice inversions on 125,000 cases, 0 brute-force
-  under-strict on 1,800 + 5,000 random cases (`RED_TEAM_H17_FIX_R4.md`).
+  under-strict on 1,800 + 5,000 random cases (`docs/red-team/RED_TEAM_H17_FIX_R4.md`).
 - **H18 → Team B R5.** R4 was overturned on three grounds. R5 closed
   the gap with `_tx_conditional_write_value`, extended
   `_source_constraint_*` for cross-tx pure-WRITE-on-initially-
   populated with DELETE-eff-no-op, and `_own_preceding_write_
   conditional` for reader-side RYOW. Verified: 0 under-strict in
   37,500 random cases at unseen seeds, 4,000 N∈{6,7} stress cases,
-  12/12 hand-built adversarial witnesses (`RED_TEAM_H18_FIX_R5.md`).
+  12/12 hand-built adversarial witnesses (`docs/red-team/RED_TEAM_H18_FIX_R5.md`).
 
 **Gaps that remained even after Phase 1.**
 
@@ -286,7 +286,7 @@ as every Chapter-2 hypothesis instead of patched ad-hoc.
   this is cp under-detection rather than encoder over-strictness, but
   it is a divergence either way. Backlog.
 - **R3' I-1/I-2/I-3 GhostFamily minor findings.**
-  `RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md` carries F2'
+  `docs/red-team/RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md` carries F2'
   (`_candidate_filter` undercounts RC phantom candidates), F5'
   (partial-fill truncation can produce false-positive forced labels
   under tight budgets), and minor per-level decomposition
@@ -300,7 +300,7 @@ as every Chapter-2 hypothesis instead of patched ad-hoc.
 
 ### Chapter 3 — Three-phase guider build
 
-`PLAN_E13_GUIDER.md` structured the rest of the project as three
+`docs/plans/PLAN_E13_GUIDER.md` structured the rest of the project as three
 sequential phases: substrate hardening (Phase 1), guider tier
 (Phase 2), wrap-up (Phase 3). Every claim went through an
 **experimenter → red-teamer** turn; the orchestrator (`HYPOTHESES.md`
@@ -315,8 +315,8 @@ downstream-observation gate; Team B R5 closing H18 through
 `_tx_conditional_write_value` + `_source_constraint_*` +
 `_own_preceding_write_conditional`) and the residuals (cp-vs-encoder
 strict-SER on cases 52/53; F2'/F5' GhostFamily caveats; `dict(rows)`
-backlog). Full reproduction in `RED_TEAM_H17_FIX_R4.md` and
-`RED_TEAM_H18_FIX_R5.md`.
+backlog). Full reproduction in `docs/red-team/RED_TEAM_H17_FIX_R4.md` and
+`docs/red-team/RED_TEAM_H18_FIX_R5.md`.
 
 Team C closed at R3 (H15 predicate-VSet algebra fixes). Team D closed
 with backlog (H10 bridge faithfulness lint and harness validation).
@@ -333,7 +333,7 @@ findings; E1' rework closed all five. R1' verified detection-power on
 each fix and surfaced two carry-over limitations as known caveats: F2'
 (`_candidate_filter` undercounts RC phantom candidates) and F5'
 (partial-fill truncation can produce false-positive forced)
-(`RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md`). Cross-validation: 29/29
+(`docs/red-team/RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md`). Cross-validation: 29/29
 boundary cases agree with `classify`.
 
 **Round 2: probe ranker (H14a).** `src/jepsen_smt/experiment_guider.py`
@@ -353,7 +353,7 @@ promise" framing was wrong (estimate overshoots under correlated
 ghosts). E2' rework closed all three and added the
 `attach_probe_observation` companion helper. R2' verified all five fixes
 and surfaced the snapshot-alignment design constraint that R3 needed
-to address (`RED_TEAM_H14A_PROBE_RANKER_R2_PRIME.md`).
+to address (`docs/red-team/RED_TEAM_H14A_PROBE_RANKER_R2_PRIME.md`).
 
 **Round 3: end-to-end demo (H14).** `scripts/h14_aphyr_demo.py` —
 closed-loop against real PostgreSQL REPEATABLE READ. The Aphyr
@@ -377,7 +377,7 @@ R3' verified literally:
 ```
 
 Both Z3 invocations and 2 PG calls per loop run confirmed
-(`RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`). The headline-case convergence
+(`docs/red-team/RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`). The headline-case convergence
 is not a one-iteration fluke: a deliberately constructed 2-free-
 position workload iterates twice (`12 → 4 → 2` family sizes; `2 → 1
 → 0` free positions, ≥50% collapse per round).
@@ -391,7 +391,7 @@ report, not a narrowing — exactly the desired behavior).
 #### Critique integration (Item 5)
 
 A hostile context-free critique of the H14 demo was authored after
-Phase 2 closed: `CRITIQUE_H14_DEMO.md`. Its strongest finding is §1;
+Phase 2 closed: `docs/reviews/CRITIQUE_H14_DEMO.md`. Its strongest finding is §1;
 other strong findings are §3, §6, §9, §10. This section walks
 through each, conceding or rebutting honestly.
 
@@ -484,7 +484,7 @@ questions."
 **§9 — R3 red-team authored the fix. Conceded.** R3 red-team
 diagnosed E3's PG-RC failure, specified the two-change architecture
 (switch to PG-RR; use retroactive-prepend), and E3' implemented it.
-`PLAN_E13_GUIDER.md:204-207` caps each Phase-2 team at "R3 + one
+`docs/plans/PLAN_E13_GUIDER.md:204-207` caps each Phase-2 team at "R3 + one
 rework"; the demo converged on the rework round, not on an
 unattacked clean pass. Honest reading: the architecture works
 because a competent reviewer specified it, and the cap meant the
@@ -508,7 +508,7 @@ testing" overshoots what one converged workload supports. Honest
 ceiling: *a closed loop on one workload at one isolation level on
 two SI DBs with one probe type and one merge primitive.*
 
-#### Cross-DB port (`CROSS_DB_PORT.md`)
+#### Cross-DB port (`docs/reviews/CROSS_DB_PORT.md`)
 
 After the demo converged on PG-RR, we ported it to SQLite WAL with
 zero changes to the GhostFamily extractor, the encoder, the probe
@@ -556,27 +556,27 @@ Every hypothesis's current status with evidence reference. (`H_PRIME`
 
 | H  | Title                                                              | Status                              | Evidence                                                                 |
 |----|--------------------------------------------------------------------|-------------------------------------|--------------------------------------------------------------------------|
-| H0 | Set-theoretic SMT differentiates DB behavior on open predicate sets| RESTATED as H0' (algorithmic supremacy framing dropped) | `CRITIQUE_E13.md`, `REPORT_E13.md`                                       |
+| H0 | Set-theoretic SMT differentiates DB behavior on open predicate sets| RESTATED as H0' (algorithmic supremacy framing dropped) | `docs/reviews/CRITIQUE_E13.md`, `docs/reviews/REPORT_E13.md`                                       |
 | H0'| E13 is type-correct Adya-with-PG-row-state oracle, info-equivalent | SUPPORTED                           | 47/47 + property tests (Chapter 1)                                       |
-| H1 | E13 sound (no false-positive consistent verdicts)                   | SUPPORTED                           | `RED_TEAM_E13_CORPUS.md`, lattice + brute-force                          |
+| H1 | E13 sound (no false-positive consistent verdicts)                   | SUPPORTED                           | `docs/red-team/RED_TEAM_E13_CORPUS.md`, lattice + brute-force                          |
 | H2 | E13 complete (no false-negative)                                    | SUPPORTED post-H18                  | property tests + Phase 1 H18 fix                                         |
-| H3 | E13 strictly more than `rw-register` on predicate workloads         | SUPPORTED                           | `RED_TEAM_PREDICATE_C.md`                                                |
+| H3 | E13 strictly more than `rw-register` on predicate workloads         | SUPPORTED                           | `docs/red-team/RED_TEAM_PREDICATE_C.md`                                                |
 | H4 | E13 covers more predicate languages than `closed-predicate`         | SUPPORTED                           | `e13_boundary_map.py`                                                    |
 | H5 | E13 detects intra-tx value-change phantoms cp misses                | SUPPORTED                           | `:true` value-phantom case in boundary corpus                            |
 | H6 | E13 faster than Elle on small-medium histories                      | SUPPORTED with caveats              | `scripts/e13_perf_scaling.py`                                            |
 | H7 | INSERT/DELETE support handles true insert phantom                   | SUPPORTED                           | INSERT/DELETE rounds + boundary cases                                    |
-| H8 | Phantom-driving harness produces intra-tx phantoms on PG-RC         | SUPPORTED                           | `RED_TEAM_PHANTOM_HARNESS.md`                                            |
+| H8 | Phantom-driving harness produces intra-tx phantoms on PG-RC         | SUPPORTED                           | `docs/red-team/RED_TEAM_PHANTOM_HARNESS.md`                                            |
 | H9 | Larger generated corpus replicates findings                         | SUPPORTED                           | 120 diverse-corpus + 20,000+ property-test cases                         |
-| H10| cp bridge translation faithful                                      | SUPPORTED with caveats              | `RED_TEAM_H10_BRIDGE_R4.md`                                              |
-| H11| Predicate-coverage advance (open-universe predicates)               | SUPPORTED (restated from family)    | `RED_TEAM_H11_FAMILY.md`                                                 |
-| H12| GhostFamily first-class API                                          | SUPPORTED                           | `RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md`                                  |
+| H10| cp bridge translation faithful                                      | SUPPORTED with caveats              | `docs/red-team/RED_TEAM_H10_BRIDGE_R4.md`                                              |
+| H11| Predicate-coverage advance (open-universe predicates)               | SUPPORTED (restated from family)    | `docs/red-team/RED_TEAM_H11_FAMILY.md`                                                 |
+| H12| GhostFamily first-class API                                          | SUPPORTED                           | `docs/red-team/RED_TEAM_H12_GHOST_FAMILY_R1_PRIME.md`                                  |
 | H13| Forced-version inferences as evidence                                | OPEN (designed in but not exercised)| n/a                                                                       |
-| H14| Experiment guider end-to-end                                         | SUPPORTED on 1 workload × 2 SI DBs (PG-RR + SQLite-WAL); see Critique integration §1, §10 | `RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`, `CROSS_DB_PORT.md`, `CRITIQUE_H14_DEMO.md` |
-| H14a| Probe ranker (info-gain)                                            | SUPPORTED with named caveats; reframed as "log2-cardinality label" not Bayesian narrowing | `RED_TEAM_H14A_PROBE_RANKER_R2_PRIME.md`, `CRITIQUE_H14_DEMO.md` §1, §3, §7      |
-| H15| VSet predicate algebra                                               | PARTIALLY SUPPORTED                 | `RED_TEAM_H15_VSET_R3.md`                                                |
-| H16| Model counting / #SMT                                                | PARTIALLY SUPPORTED + restated      | `RED_TEAM_H16_COUNTING_R3.md`                                            |
-| H17| Cross-tx INSERT/DELETE ordering gap                                  | FIXED (R4)                          | `RED_TEAM_H17_FIX_R4.md`                                                 |
-| H18| Pure-WRITE on insertable keys                                        | FIXED (R5)                          | `RED_TEAM_H18_FIX_R5.md`                                                 |
+| H14| Experiment guider end-to-end                                         | SUPPORTED on 1 workload × 2 SI DBs (PG-RR + SQLite-WAL); see Critique integration §1, §10 | `docs/red-team/RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`, `docs/reviews/CROSS_DB_PORT.md`, `docs/reviews/CRITIQUE_H14_DEMO.md` |
+| H14a| Probe ranker (info-gain)                                            | SUPPORTED with named caveats; reframed as "log2-cardinality label" not Bayesian narrowing | `docs/red-team/RED_TEAM_H14A_PROBE_RANKER_R2_PRIME.md`, `docs/reviews/CRITIQUE_H14_DEMO.md` §1, §3, §7      |
+| H15| VSet predicate algebra                                               | PARTIALLY SUPPORTED                 | `docs/red-team/RED_TEAM_H15_VSET_R3.md`                                                |
+| H16| Model counting / #SMT                                                | PARTIALLY SUPPORTED + restated      | `docs/red-team/RED_TEAM_H16_COUNTING_R3.md`                                            |
+| H17| Cross-tx INSERT/DELETE ordering gap                                  | FIXED (R4)                          | `docs/red-team/RED_TEAM_H17_FIX_R4.md`                                                 |
+| H18| Pure-WRITE on insertable keys                                        | FIXED (R5)                          | `docs/red-team/RED_TEAM_H18_FIX_R5.md`                                                 |
 
 Retired (overturned-then-replaced): the original "20× SMT-guided
 generation speedup" became a 5× claim over a structurally-fair-random
@@ -661,7 +661,7 @@ Headline result caveats:
     `(T0, k=2) → 0` would pass. Mutation battery is open work.
     See Critique §8.
 11. **Phase-2 R3 was scheduled-cap convergence, not unattacked-pass
-    convergence** (`PLAN_E13_GUIDER.md:204-207`). Demo converged on
+    convergence** (`docs/plans/PLAN_E13_GUIDER.md:204-207`). Demo converged on
     the E3' rework round after R3 red-team specified the
     architecture. See Critique §9.
 
@@ -749,7 +749,7 @@ the work, in roughly increasing cost:
 - **Performance crossover measurement.** Encoder scales with
   `n_keys × n_txns × ops_per_tx`; cp uses graph algorithms with
   known polynomial bounds. Crossover point unmeasured at scale.
-- **Multi-clock distributed extension.** PLAN.md's E12 (Spanner-
+- **Multi-clock distributed extension.**`docs/plans/PLAN.md`'s E12 (Spanner-
   style commit-wait timing) is the natural next ground.
 - **Soundness proof.** Pencil-and-paper proof that the encoder's
   accept-set is exactly the textbook accept-set for each level
@@ -786,7 +786,7 @@ After the full arc:
   SQLite-WAL, byte-identical); 2 iterations on a 2-free adversarial
   case.
 - All headline numbers reproduce literally
-  (`RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`; `CROSS_DB_PORT.md`).
+  (`docs/red-team/RED_TEAM_H14_APHYR_DEMO_R3_PRIME.md`; `docs/reviews/CROSS_DB_PORT.md`).
 
 Narrowed yes to the original Aphyr question: *set-theoretic
 reasoning over predicate version-sets exposes a family of consistent

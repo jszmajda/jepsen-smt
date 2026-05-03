@@ -24,3 +24,6 @@ datasets/
 .vscode/
 .idea/
 *.swp
+
+# Claude Code local state (subagent worktrees, scheduled tasks)
+.claude/

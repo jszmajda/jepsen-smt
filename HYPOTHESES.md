@@ -28,7 +28,7 @@ ones get updated as evidence accumulates or red-teams attack them.
   cases each
 - 13-round adversarial red-team: converged at round 13
 **Why weakened:** post-conversation 2026-05-02, two cumulative reviews
-(`CRITIQUE_E13.md`, `REPORT_E13.md`) clarified that what we built is a
+(`docs/reviews/CRITIQUE_E13.md`, `docs/reviews/REPORT_E13.md`) clarified that what we built is a
 *type-correct constraint-based reimplementation* of Adya-with-PG-row-
 state isolation inference, not a set-theoretic *advance* over graph-
 cycle algorithms. E13 asks Z3 "does some valid serial order exist?" —
@@ -56,7 +56,7 @@ which we currently don't.
 enumerated serial orders and confirmed E13's UNSAT verdicts on the
 30 corpus histories. SI-encoding boundary bug fixed (boundary-events-
 distinct constraint added).
-**Evidence:** `RED_TEAM_E13_CORPUS.md`, `RED_TEAM_PREDICATE_A.md`
+**Evidence:** `docs/red-team/RED_TEAM_E13_CORPUS.md`, `docs/red-team/RED_TEAM_PREDICATE_A.md`
 
 ### H2 — E13's SMT encoding is complete (no false-negative verdicts that miss real anomalies)
 **Status:** PROVISIONAL — three RYOW false negatives caught and fixed.
@@ -68,7 +68,7 @@ corpus larger than 12 cases.
 ### H3 — E13 covers strictly more cases than Elle's standard rw-register on predicate workloads
 **Status:** SUPPORTED.
 **Evidence:** rw-register has zero predicate support (verified by
-exhaustive grep: `RED_TEAM_PREDICATE_C.md`). On every predicate-
+exhaustive grep: `docs/red-team/RED_TEAM_PREDICATE_C.md`). On every predicate-
 bearing case in the boundary corpus, rw-register defaults to permissive.
 
 ### H4 — E13 covers strictly more predicate languages than Elle's closed-predicate
@@ -116,10 +116,10 @@ predicate workloads when commits are interleaved.
 ### H10 — The closed-predicate bridge translation is faithful (no Elle-side bugs introduced by our translation that bias the comparison toward E13)
 **Status:** SUPPORTED with caveats (2026-05-02, Team D round 1; R2 ablation 2026-04-27).
 **Evidence:** 12/12 boundary cases match on strongest-consistency for both
-rw-register and closed-predicate (`H10_BRIDGE_AUDIT.md`); 12/12 anomaly-
+rw-register and closed-predicate (`docs/demos/H10_BRIDGE_AUDIT.md`); 12/12 anomaly-
 type sets match; 12+4 adversarial probes match. Time-reversal probe
 confirms the post-2026-04-26 realtime-passing fix is intact.
-**Red-team verdict:** SUPPORTS_CLAIM (`RED_TEAM_H10_BRIDGE.md`). Mutation
+**Red-team verdict:** SUPPORTS_CLAIM (`docs/red-team/RED_TEAM_H10_BRIDGE.md`). Mutation
 testing: 4/5 mutation classes caught directly by the 12-case audit; 1/5
 (drop `:time` from `build-cp-history`) caught only by probe 11. So the
 realtime sub-claim depends on the probe, not on the main 12 cases.
@@ -139,7 +139,7 @@ realtime sub-claim depends on the probe, not on the main 12 cases.
   through faithfully; cp silently accepts. `cp-mops-for-tx` docstring
   documents the passthrough.
 
-**R2 red-team verdict (`RED_TEAM_H10_BRIDGE_R2.md`):** SUPPORTS the
+**R2 red-team verdict (`docs/red-team/RED_TEAM_H10_BRIDGE_R2.md`):** SUPPORTS the
 high-level H10 SUPPORTED but three R2 framing claims do not survive:
 - **F1 fix is a snapshot, not a regression guard.** Re-adding `[:mod m t]`
   to the docstring is undetectable by the audit (no doc-lint). Adding a
@@ -207,7 +207,7 @@ inhabitedness.
 
 ### H11 — Predicate-coverage advance: E13 handles open-universe predicates (`lt`, `range`, `neq`, etc.) that cp's translator returns `unsupported` for
 **Status:** RESTATED 2026-05-02 (Team A round 2). Original family-power
-framing OVERTURNED in round 1 (`RED_TEAM_H11_FAMILY.md`); the demo
+framing OVERTURNED in round 1 (`docs/red-team/RED_TEAM_H11_FAMILY.md`); the demo
 held up only as a predicate-coverage example.
 **Evidence:**
 - For cp-translatable predicates (e.g. `eq`), cp matches E13 on every
@@ -277,12 +277,12 @@ explicitly out of scope this round:
 **Round-1 status (preserved for context):** PARTIALLY SUPPORTED with concrete soundness bug.
 **Evidence:** `src/jepsen_smt/vset.py` implements predicate algebra with
 `intersect`, `union`, `complement`, `project`, `narrow`,
-`universal_emptiness_check`. `H15_VSET_DEMO.md` shows six demos:
+`universal_emptiness_check`. `docs/demos/H15_VSET_DEMO.md` shows six demos:
 finite-universe intersection composes 5 predicates in 0.011ms; open-V
 narrowing returns forced values; symbolic emptiness check decides
 `(gt v 100) ∧ (lt v 50)` UNSAT in 0.65ms with no enumeration.
 **Red-team verdict:** PARTIALLY_SUPPORTED with 7 substantive issues
-(`RED_TEAM_H15_VSET.md`):
+(`docs/red-team/RED_TEAM_H15_VSET.md`):
 - **A1 SOUNDNESS BUG**: `forced_value` silently truncates the alt-search
   by `search_lo`/`search_hi`; if any alt lies outside the window the
   function lies and returns a wrong forced value.
@@ -319,7 +319,7 @@ still Z3, equivalent to E13's existing encoder.
 - Cross-validation property test at `scripts/h15_vset_property.py`: 28
   in-scope cases pass, 0 divergences.
 
-**R2 red-team verdict (`RED_TEAM_H15_VSET_R2.md`):** SUPPORTS the
+**R2 red-team verdict (`docs/red-team/RED_TEAM_H15_VSET_R2.md`):** SUPPORTS the
 fixes. Detection-power confirmed via in-process monkey-patches; A1
 unbounded probe sound across vocabulary including 2^40 / 10^18 values;
 A2 plumbing correct; A3 raises consistently; 28/19 in-scope/out-of-scope
@@ -345,7 +345,7 @@ before `dict(rows)` or use list-of-tuples); decide on the K=() guard
 ### H18 — `_tx_effective_state` drops pure-WRITE writers on insertable keys, producing false-negatives in all four production checkers
 **Status:** OPEN — surfaced by Team B R3 red-team on 2026-05-02 as a side-finding while validating the H16 counting fix's "latent inference.py" claim.
 
-**Evidence (`RED_TEAM_H16_COUNTING_R3.md`):** `_writers_of_key` /
+**Evidence (`docs/red-team/RED_TEAM_H16_COUNTING_R3.md`):** `_writers_of_key` /
 `_tx_effective_state` in `src/jepsen_smt/inference.py` compute effective
 state per-tx-in-isolation. A pure-WRITE on an *insertable* key (a key
 some OTHER tx INSERTs) starts from `present=False` for the
@@ -394,7 +394,7 @@ semantics.
 **Status:** OPEN — R2 fix attempt OVERTURNED by Team A R2 red-team (2026-05-02). Needs R3 narrowing.
 
 **R2 fix attempt (committed but over-strict):**
-**Evidence (`RED_TEAM_H11_FAMILY.md`):** in a 4-tx wrinkle variant of
+**Evidence (`docs/red-team/RED_TEAM_H11_FAMILY.md`):** in a 4-tx wrinkle variant of
 the H11 demo, E13 returns strict-ser PASS via a serial-order model
 where T2 (deleter of key K) precedes T1 (inserter of key K). cp
 correctly REJECTS at SER with `G-single-item`. No global constraint in
@@ -422,7 +422,7 @@ The experimenter framed this as "an honest tightening — under PG's
 strongest interpretation (SSI with predicate locks)…" but R2 red-team
 overturned that framing — see below.
 
-**R2 red-team verdict: OVERTURNS (`RED_TEAM_H17_FIX_R2.md`):**
+**R2 red-team verdict: OVERTURNS (`docs/red-team/RED_TEAM_H17_FIX_R2.md`):**
 - **False positives on real PG histories** verified against PostgreSQL
   17.6 SERIALIZABLE:
   - Probes 4b/7/9 (intra-tx INSERT-DELETE shadowing cross-tx INSERT):
@@ -459,10 +459,10 @@ strict-ser to match cp and PG.
 **Status:** PARTIALLY SUPPORTED, projection-choice rhetoric WEAKENED, ApproxMC bridge OVERTURNED (2026-05-02, Team B round 1).
 **Evidence:** `src/jepsen_smt/counting.py` rebuilds SI/SER/strict-SER
 constraints + counts via blocking-clause enumeration. Six boundary cases
-in `H16_COUNTING_DEMO.md`. Two cases distinguish what L-legality flattens:
+in `docs/demos/H16_COUNTING_DEMO.md`. Two cases distinguish what L-legality flattens:
 S2-shape DELETE (SI=3/6 vs SER=1/6) and INSERT-DELETE-INSERT-NULL
 (SI=24/24 vs SER=12/24).
-**Red-team verdict:** WEAKENS+OVERTURNS (`RED_TEAM_H16_COUNTING.md`):
+**Red-team verdict:** WEAKENS+OVERTURNS (`docs/red-team/RED_TEAM_H16_COUNTING.md`):
 - **Mechanical correctness SUPPORTS**: independent brute-force
   enumeration agrees with E13's blocking-clause SER count on all six.
 - **Projection choice WEAKENS claim 4**: swapping SI's projection from
@@ -487,7 +487,7 @@ projection count."
 - ApproxMC bridge removed (`-127` LOC). Verified by `grep -rn
   "approxmc\|pyapproxmc" --include="*.py"` → 0 hits.
 - Projection-choice paragraph added to `counting.py` module docstring
-  and `H16_COUNTING_DEMO.md`.
+  and `docs/demos/H16_COUNTING_DEMO.md`.
 - Property test at `scripts/h16_counting_property.py`: brute-force
   enumerate N! permutations for 6 cases (N≤4); reports `PASS (12
   assertions on 6 cases)`.
@@ -495,7 +495,7 @@ projection count."
   SI=3 explains how much weaker than promised an SER-illegal SI-legal
   observation actually is).
 
-**R2 red-team verdict (`RED_TEAM_H16_COUNTING_R2.md`): WEAKENS+OVERTURNS
+**R2 red-team verdict (`docs/red-team/RED_TEAM_H16_COUNTING_R2.md`): WEAKENS+OVERTURNS
 the cleanup's "defensibly SUPPORTED" framing.**
 - ApproxMC genuinely gone — SUPPORTS.
 - Property test catches asymmetric bugs (mutations A/B/C); blind to
@@ -547,7 +547,7 @@ number (108) for IDIN event-rank.
   inflation: count=1 / n_total=1 (was count=2 / n_total=1).
 - Property test widened to all 48 boundary cases with N ≤ 4. **96
   assertions on 48 cases, all pass post-fix** (was 12 on 6).
-- `H16_COUNTING_DEMO.md` and `counting.py` docstring: 73 → 108 for
+- `docs/demos/H16_COUNTING_DEMO.md` and `counting.py` docstring: 73 → 108 for
   the IDIN event-rank projection number.
 - `requirements.txt`: dropped `pyapproxmc==4.1.24` (declared but
   never imported since R2's removal).
@@ -573,7 +573,7 @@ fair-random baseline. The original framing was an artifact of how
 weak the original random was. Plus a separate bug surfaced: the SMT
 solver wasn't actually steering; the test shape was hand-written.
 After rebuilding the generator to put Z3 in the design loop, the 5×
-held up. (See E1 catalog entry, `RED_TEAM_E1.md`.)
+held up. (See E1 catalog entry, `docs/red-team/RED_TEAM_E1.md`.)
 
 ### Original Hypothesis: "27/30 anti-dep cycles E13 detects that Elle misses"
 **Final status:** WEAKENED to 24/30 with explicit honest framing.
@@ -582,7 +582,7 @@ left 23 distinct. The framing implied a structural Elle limitation
 when in fact our bridge was discarding realtime evidence. After
 fixing the bridge to pass realtime info to Elle, gap shrank. The
 honest claim — "for arbitrary-predicate / open-universe workloads,
-E13 is the only oracle" — survives. (See `RED_TEAM_E13_CORPUS.md`.)
+E13 is the only oracle" — survives. (See `docs/red-team/RED_TEAM_E13_CORPUS.md`.)
 
 ## How this register is maintained
 
