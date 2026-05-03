@@ -216,6 +216,7 @@ framework. The README, like `FINDINGS.md`, says so plainly.
 | **`docs/reviews/CROSS_DB_PORT.md`** | The SQLite WAL generalization datapoint. |
 | **`docs/plans/thesis.md`** | The original POC brief. |
 | **`docs/plans/PLAN.md`** | The 12-experiment portfolio that framed E1–E13. |
+| **`docs/COLLABORATION.md`** | How the human/LLM collaboration actually ran. |
 
 The headline code:
 
